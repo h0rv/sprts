@@ -2,7 +2,13 @@
 zig-out/
 zig-pkg/
 apps/server/zig-pkg/
+.worktrees/
 .env
 node_modules/
 .wrangler/
 .dev.vars
+data/
+.pi/tasks/
+__pycache__/
+*.pyc
+/art-all.log
