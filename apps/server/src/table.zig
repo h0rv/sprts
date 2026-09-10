@@ -234,6 +234,90 @@ pub fn writeLine(w: *std.Io.Writer, s: []const u8, width: usize, code: ?[]const 
     try w.writeByte('\n');
 }
 
+/// Word-wrap `s` onto ragged lines of at most `width` columns: splits at
+/// word boundaries (spaces and control bytes, which render as blanks
+/// anyway), hard-breaking an over-long word at code-point boundaries.
+/// Each line holds at most `width` cells AND `width` bytes, so the
+/// truncating emitters (`writeLine`, `render.writeHtmlLine` — both keyed
+/// off the byte-budget `fit`) pass wrapped lines through untouched: no
+/// ellipsis, ever. Lines join with single spaces (runs collapse); free
+/// each line plus the slice itself when done.
+pub fn wrapLines(allocator: std.mem.Allocator, s: []const u8, width: usize) ![][]u8 {
+    const max_w: usize = @max(width, 1);
+    var words: std.ArrayList([]const u8) = .empty;
+    defer words.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) {
+        const d = decode(s, i);
+        if (d.cp == ' ' or isControl(d.cp)) {
+            i += d.len;
+            continue;
+        }
+        const start = i;
+        while (i < s.len) {
+            const e = decode(s, i);
+            if (e.cp == ' ' or isControl(e.cp)) break;
+            i += e.len;
+        }
+        try words.append(allocator, s[start..i]);
+    }
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |line| allocator.free(line);
+        out.deinit(allocator);
+    }
+    var cur: std.ArrayList(u8) = .empty;
+    defer cur.deinit(allocator);
+    var cur_cells: usize = 0;
+    for (words.items) |word| {
+        var j: usize = 0;
+        while (j < word.len) {
+            // One fitting piece: the whole word, or the next code-point
+            // chunk of an over-long word (cells and bytes both bounded
+            // so downstream `fit` never truncates).
+            var k = j;
+            var cells: usize = 0;
+            const fits = textCells(word[j..]) <= max_w and word[j..].len <= max_w;
+            if (fits) {
+                k = word.len;
+                cells = textCells(word[j..]);
+            } else {
+                while (k < word.len) {
+                    const d = decode(word, k);
+                    const cw = cellWidth(d.cp);
+                    if (k > j and (cells + cw > max_w or (k + d.len) - j > max_w)) break;
+                    cells += cw;
+                    k += d.len;
+                }
+                if (k == j) {
+                    // One atomic char wider than the page: emit it alone
+                    // rather than looping forever.
+                    const d = decode(word, j);
+                    cells = cellWidth(d.cp);
+                    k = j + d.len;
+                }
+            }
+            const piece = word[j..k];
+            j = k;
+            if (cur.items.len == 0) {
+                try cur.appendSlice(allocator, piece);
+                cur_cells = cells;
+            } else if (cur_cells + 1 + cells <= max_w and cur.items.len + 1 + piece.len <= max_w) {
+                try cur.append(allocator, ' ');
+                try cur.appendSlice(allocator, piece);
+                cur_cells += 1 + cells;
+            } else {
+                try out.append(allocator, try allocator.dupe(u8, cur.items));
+                cur.clearRetainingCapacity();
+                try cur.appendSlice(allocator, piece);
+                cur_cells = cells;
+            }
+        }
+    }
+    if (cur.items.len > 0) try out.append(allocator, try allocator.dupe(u8, cur.items));
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn writeRule(w: *std.Io.Writer, which: Rule, inner: usize) !void {
     const left: []const u8 = switch (which) {
         .top => "┌",
@@ -258,7 +342,7 @@ pub fn writeRule(w: *std.Io.Writer, which: Rule, inner: usize) !void {
 pub fn spacerRow(w: *std.Io.Writer, inner: usize) !void {
     try w.writeAll("│ ");
     var i: usize = 0;
-    while (i < inner - 2) : (i += 1) try w.writeByte(' ');
+    while (i < inner -| 2) : (i += 1) try w.writeByte(' ');
     try w.writeAll(" │\n");
 }
 
@@ -272,7 +356,7 @@ pub const Table = struct {
     }
 
     pub fn row(self: Table, line: []const u8, code: ?[]const u8) !void {
-        try writeRow(self.writer, line, self.inner - 2, code, self.color);
+        try writeRow(self.writer, line, self.inner -| 2, code, self.color);
     }
 
     pub fn participantRow(self: Table, participant: domain.Participant) !void {
@@ -289,11 +373,11 @@ pub const Table = struct {
         if (participant.abbreviation.len > 0) {
             try writeCell(w, participant.abbreviation, 4, mark, self.color);
             try w.writeByte(' ');
-            name_width = inner - 2 - 12;
+            name_width = inner -| 2 -| 12;
         } else {
             // Athlete identities carry no abbreviation: the name absorbs
             // the abbr cell plus its separator.
-            name_width = inner - 2 - 7;
+            name_width = inner -| 2 -| 7;
         }
         name_width = name_width -| suffix_len;
         try writeCell(w, participant.name, name_width, mark, self.color);
@@ -338,6 +422,17 @@ fn xtermRgb(idx: u8) [3]u16 {
     return .{ 0, 0, 0 };
 }
 
+/// Band-pass for logo ink. `isDarkXterm` (below) drops near-black runs
+/// unreadable on dark terminals; `isLightXterm` drops near-white runs
+/// unreadable on light backgrounds (our light-theme paper #f4f1e8).
+/// Mid colors (team reds, blues, oranges) pass both filters untouched,
+/// so most logo color survives while no run is ever invisible.
+fn isLightXterm(idx: u8) bool {
+    const rgb = xtermRgb(idx);
+    const luma = 2126 * @as(u32, rgb[0]) + 7152 * @as(u32, rgb[1]) + 722 * @as(u32, rgb[2]);
+    return luma > 2000000;
+}
+
 /// True when an xterm color is too dark to read on a dark terminal
 /// background (gruvbox-dark and friends): near-black logo ink rendered
 /// in SGR black is invisible, while the terminal foreground (mono mark)
@@ -353,7 +448,15 @@ fn isDarkXterm(idx: u8) bool {
 /// palette index is unreadably dark and keeping the glyphs. Other runs
 /// (resets) pass through so open spans still close. Keeps logo ink
 /// visible on dark terminals without regenerating the data files.
-fn writeContrastLine(w: *std.Io.Writer, line: []const u8) !void {
+///
+/// Terminal rule only: backgrounds out there are overwhelmingly dark, so
+/// dark ink drops to the (readable) default foreground while light ink
+/// keeps its color. Light-background terminals invert the problem and
+/// cannot be detected over curl, so no query parameter can fix them —
+/// the assumption is documented here instead of threaded through every
+/// route. HTML takes the stricter band-pass (see `writeArtLineHtml`)
+/// because the page knows both of its themes.
+pub fn writeContrastLine(w: *std.Io.Writer, line: []const u8) !void {
     var i: usize = 0;
     while (i < line.len) {
         if (line[i] == 0x1b and i + 1 < line.len and line[i + 1] == '[') {
@@ -409,11 +512,20 @@ pub fn writeArtLineHtml(
             if (j >= line.len) return;
             const seq = line[i .. j + 1];
             if (parseXtermIndex(seq)) |idx| {
-                if (open) try w.writeAll("</span>");
-                const rgb = xtermRgb(idx);
-                const span = std.fmt.bufPrint(&buf, "<span style=\"color:rgb({d},{d},{d})\">", .{ rgb[0], rgb[1], rgb[2] }) catch unreachable;
-                try w.writeAll(span);
-                open = true;
+                // Band-pass (see `isLightXterm`): extremes inherit the
+                // page ink on both themes; mids get their rgb span.
+                if (isDarkXterm(idx) or isLightXterm(idx)) {
+                    if (open) {
+                        try w.writeAll("</span>");
+                        open = false;
+                    }
+                } else {
+                    if (open) try w.writeAll("</span>");
+                    const rgb = xtermRgb(idx);
+                    const span = std.fmt.bufPrint(&buf, "<span style=\"color:rgb({d},{d},{d})\">", .{ rgb[0], rgb[1], rgb[2] }) catch unreachable;
+                    try w.writeAll(span);
+                    open = true;
+                }
             } else {
                 if (open) {
                     try w.writeAll("</span>");
@@ -429,39 +541,22 @@ pub fn writeArtLineHtml(
     if (open) try w.writeAll("</span>");
 }
 
+/// One braille art row as document text: contrast-filtered glyphs plus
+/// a newline. No borders, no padding — art blocks are ragged by nature
+/// and breathe inside the page like any other section.
 pub fn writeArtRow(w: *std.Io.Writer, line: []const u8, inner: usize) !void {
-    try w.writeAll("│ ");
+    _ = inner;
     try writeContrastLine(w, line);
-    var i: usize = countCells(line);
-    while (i < inner - 2) : (i += 1) try w.writeByte(' ');
-    try w.writeAll(" │\n");
+    try w.writeByte('\n');
 }
 
-/// One braille art row as HTML: SGR color runs become rgb spans via
-/// `writeArtLineHtml`, uncolored glyphs pass through escaped. Padding
-/// uses visible cells so the frame aligns with the text renderer.
-pub fn writeArtRowHtml(allocator: std.mem.Allocator, w: *std.Io.Writer, line: []const u8, inner: usize) !void {
-    var cell: std.Io.Writer.Allocating = .init(allocator);
-    defer cell.deinit();
-    try writeArtLineHtml(&cell.writer, line, escapeByte);
-    const frag = try cell.toOwnedSlice();
-    defer allocator.free(frag);
-    try w.writeAll("│ ");
-    try w.writeAll(frag);
-    var i: usize = countCells(line);
-    while (i < inner - 2) : (i += 1) try w.writeByte(' ');
-    try w.writeAll(" │\n");
-}
-
-fn escapeByte(w: *std.Io.Writer, b: u8) !void {
-    switch (b) {
-        '&' => try w.writeAll("&amp;"),
-        '<' => try w.writeAll("&lt;"),
-        '>' => try w.writeAll("&gt;"),
-        '"' => try w.writeAll("&quot;"),
-        '\'' => try w.writeAll("&#39;"),
-        else => try w.writeByte(b),
-    }
+/// One full-width horizontal separator: `width` ─ cells plus a newline.
+/// Document pages separate sections with these (or blank lines) instead
+/// of box rules; unlike a frame they fit any viewport without scrolling.
+pub fn writeSeparator(w: *std.Io.Writer, width: usize) !void {
+    var i: usize = 0;
+    while (i < width) : (i += 1) try w.writeAll("─");
+    try w.writeByte('\n');
 }
 
 /// Both teams' marks side by side at `.xs`: a horizontal card instead of
@@ -507,14 +602,11 @@ pub fn writeGameMarks(w: *std.Io.Writer, allocator: std.mem.Allocator, league: [
     }
 
     const gap: usize = 2;
-    if (n < 2 or widths[0] + gap + widths[1] > inner - 2) {
+    if (n < 2 or widths[0] + gap + widths[1] > inner -| 2) {
         for (rows[0..n]) |list| {
             for (list.items) |line| {
                 if (line.len == 0) {
-                    try w.writeAll("│ ");
-                    var i: usize = 0;
-                    while (i < inner - 2) : (i += 1) try w.writeByte(' ');
-                    try w.writeAll(" │\n");
+                    try w.writeByte('\n');
                 } else {
                     try writeArtRow(w, line, inner);
                 }
@@ -524,20 +616,27 @@ pub fn writeGameMarks(w: *std.Io.Writer, allocator: std.mem.Allocator, league: [
     }
     const height = @max(rows[0].items.len, rows[1].items.len);
     for (0..height) |r| {
-        try w.writeAll("│ ");
+        // Buffer the composed pair, then filter: side-by-side rows carry
+        // both teams' SGR runs raw, so dark ink would vanish on dark
+        // terminals without the same contrast pass the stacked path gets.
+        var row: std.Io.Writer.Allocating = .init(allocator);
+        defer row.deinit();
         for (0..2) |i| {
             if (i == 1) {
                 var g: usize = 0;
-                while (g < gap) : (g += 1) try w.writeByte(' ');
+                while (g < gap) : (g += 1) try row.writer.writeByte(' ');
             }
             const line = if (r < rows[i].items.len) rows[i].items[r] else "";
-            try w.writeAll(line);
+            try row.writer.writeAll(line);
             var pad: usize = widths[i] - countCells(line);
-            while (pad > 0) : (pad -= 1) try w.writeByte(' ');
+            while (pad > 0) : (pad -= 1) try row.writer.writeByte(' ');
         }
-        var fill: usize = inner - 2 - (widths[0] + gap + widths[1]);
-        while (fill > 0) : (fill -= 1) try w.writeByte(' ');
-        try w.writeAll(" │\n");
+        var fill: usize = (inner -| 2) -| (widths[0] + gap + widths[1]);
+        while (fill > 0) : (fill -= 1) try row.writer.writeByte(' ');
+        const text = try row.toOwnedSlice();
+        defer allocator.free(text);
+        try writeContrastLine(w, std.mem.trimEnd(u8, text, " "));
+        try w.writeByte('\n');
     }
 }
 
@@ -911,99 +1010,129 @@ test "parity: rules, cells, rows, fit match pre-consolidation render" {
     );
 }
 
-test "hardened battery: interior blank mark rows survive the card" { // MLS ATX xs carries interior empty rows (disconnected logo). The old
-    // inline copy dropped every empty split line, compressing the logo;
-    // the shared path preserves them as blank cells.
+// True when a line carries braille cells anywhere (not just leading):
+// pair rows can open with padding when one side's row is short.
+fn hasBraille(line: []const u8) bool {
+    var bi: usize = 0;
+    while (bi + 2 < line.len) : (bi += 1) {
+        if (line[bi] == 0xE2 and line[bi + 1] >= 0xA0 and line[bi + 1] <= 0xA3) return true;
+    }
+    return false;
+}
+
+test "hardened battery: interior blank mark rows survive the card" { // Pair choice (2026-09): the MLS ATX/HOU xs marks this test pinned were
+    // legitimately regenerated with NO interior blanks (4 solid rows each),
+    // so they can no longer prove blank preservation. Of all checked-in xs
+    // marks, only the ALCN marks (ncaaf/ncaam/ncaaw) carry an interior blank
+    // line, so this test pairs NCAAF ALCN (blank inside) with NCAAF ALA
+    // (solid). The old inline copy dropped every empty split line,
+    // compressing the logo; the shared path preserves them as blank cells.
+    const league = "ncaaf";
     const board: domain.Scoreboard = .{
-        .league = "mls",
-        .league_name = "MLS",
+        .league = league,
+        .league_name = "NCAAF",
         .date = "2026-09-06",
         .source = "test",
         .games = &.{
             .{
                 .id = "1",
-                .name = "ATX at HOU",
+                .name = "ALCN at ALA",
                 .starts_at = "2026-09-06T17:00Z",
                 .state = "post",
                 .status = "Final",
                 .participants = &.{
-                    .{ .id = "1", .name = "Austin FC", .abbreviation = "ATX", .score = "1", .winner = true },
-                    .{ .id = "2", .name = "Houston Dynamo", .abbreviation = "HOU", .score = "0", .winner = false },
+                    .{ .id = "1", .name = "Alcorn State Braves", .abbreviation = "ALCN", .score = "1", .winner = true },
+                    .{ .id = "2", .name = "Alabama Crimson Tide", .abbreviation = "ALA", .score = "0", .winner = false },
                 },
             },
         },
     };
     const output = try renderBoard(std.testing.allocator, board, false, 52);
     defer std.testing.allocator.free(output);
-    try expectOneFrame(output, 52, false);
-    // Raw ATX xs rows (minus the file's trailing newline) each surface as
-    // one card row: interior blanks included. ATX and HOU both carry 5
-    // rows, so the 5-line card contains every row of each mark; counting
-    // per-mark matches (blank card rows match both marks' blanks, and
-    // padded short rows are substrings of the card line) proves no row
-    // was dropped rather than asserting an exact line identity.
-    const atx = core.art.teamArt("mls", "ATX", .xs).?;
-    const hou = core.art.teamArt("mls", "HOU", .xs).?;
-    var atx_rows: usize = 0;
-    var split = std.mem.splitScalar(u8, atx, '\n');
-    while (split.next()) |line| {
-        if (split.index == null and line.len == 0) break; // trailing newline
-        atx_rows += 1;
+    // No frame assertion here: the shared marks renderer is ragged by
+    // design (the box helper only frames text rows). Validity + no ANSI
+    // still hold with color off.
+    _ = try std.unicode.Utf8View.init(output);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\x1b[") == null);
+    // Raw mark rows the way writeGameMarks splits them: every line is a
+    // row, only the file's trailing newline is skipped. Counts are derived
+    // from the data at test time, never hardcoded, so a future
+    // regeneration keeps passing unless the geometry itself changes — and
+    // then it fails HERE with the fresh numbers visible, instead of
+    // tripping over stale literals.
+    const left_mark = core.art.teamArt(league, "ALCN", .xs).?;
+    const right_mark = core.art.teamArt(league, "ALA", .xs).?;
+    var left_rows: std.ArrayList([]const u8) = .empty;
+    defer left_rows.deinit(std.testing.allocator);
+    var lsplit = std.mem.splitScalar(u8, left_mark, '\n');
+    while (lsplit.next()) |line| {
+        if (lsplit.index == null and line.len == 0) break; // trailing newline
+        try left_rows.append(std.testing.allocator, line);
     }
-    var hou_rows: usize = 0;
-    var hsplit = std.mem.splitScalar(u8, hou, '\n');
-    while (hsplit.next()) |line| {
-        if (hsplit.index == null and line.len == 0) break;
-        hou_rows += 1;
+    var right_rows: std.ArrayList([]const u8) = .empty;
+    defer right_rows.deinit(std.testing.allocator);
+    var rsplit = std.mem.splitScalar(u8, right_mark, '\n');
+    while (rsplit.next()) |line| {
+        if (rsplit.index == null and line.len == 0) break;
+        try right_rows.append(std.testing.allocator, line);
     }
-    try std.testing.expectEqual(@as(usize, 5), atx_rows);
-    try std.testing.expectEqual(@as(usize, 5), hou_rows);
-    // Card height is the taller mark: ATX and HOU both carry 5 rows, so
-    // the card has 5 art rows. Row index 2 is blank in BOTH marks (shared
-    // gap), so braille rows = 4 and all-blank art rows = 1: the blank must
-    // still be present as a padded frame row, proving interior blanks are
-    // preserved rather than dropped (the old inline copy dropped them,
-    // compressing the logo vertically).
-    var card_rows: usize = 0;
+    // The test proves something only while the left mark actually has an
+    // interior blank: fail loudly if a future regeneration removes it, so
+    // the next reader knows to pick a new pair rather than silently
+    // asserting nothing.
+    var interior_blanks: usize = 0;
+    for (left_rows.items, 0..) |line, i| {
+        if (line.len == 0 and i > 0 and i + 1 < left_rows.items.len) interior_blanks += 1;
+    }
+    try std.testing.expect(interior_blanks > 0);
+    var left_width: usize = 0;
+    for (left_rows.items) |line| left_width = @max(left_width, countCells(line));
+    var right_width: usize = 0;
+    for (right_rows.items) |line| right_width = @max(right_width, countCells(line));
+    // renderBoard(52) gives inner 50, 48 usable: the pair plus the 2-cell
+    // gap must fit, or writeGameMarks stacks the marks and the per-index
+    // assertions below do not apply.
+    try std.testing.expect(left_width + 2 + right_width <= 48);
+    // Card height is the taller mark: every row of each mark surfaces as
+    // one card row. Collect them in order (braille anywhere on the line:
+    // a side-by-side row with one blank side still carries the other's).
+    var card: std.ArrayList([]const u8) = .empty;
+    defer card.deinit(std.testing.allocator);
     var out_lines = std.mem.splitScalar(u8, output, '\n');
     while (out_lines.next()) |line| {
-        if (line.len == 0 or line[0] != 0xE2) continue;
-        // Art rows carry braille U+2800-U+28FF (E2 A0 80 .. E2 A3 BF).
-        var has_braille = false;
-        var bi: usize = 0;
-        while (bi + 2 < line.len) : (bi += 1) {
-            if (line[bi] == 0xE2 and line[bi + 1] >= 0xA0 and line[bi + 1] <= 0xA3) {
-                has_braille = true;
-                break;
-            }
-        }
-        if (!has_braille) continue;
-        card_rows += 1;
+        if (hasBraille(line)) try card.append(std.testing.allocator, line);
     }
-    try std.testing.expectEqual(@as(usize, 4), card_rows);
-    // The shared-blank row renders as a frame row with no braille but
-    // full frame width (interior to the card, between art rows).
-    var seen_art = false;
-    var blank_inside = false;
-    out_lines = std.mem.splitScalar(u8, output, '\n');
-    while (out_lines.next()) |line| {
-        if (line.len == 0 or line[0] != 0xE2) continue;
-        var has_braille = false;
-        var bi: usize = 0;
-        while (bi + 2 < line.len) : (bi += 1) {
-            if (line[bi] == 0xE2 and line[bi + 1] >= 0xA0 and line[bi + 1] <= 0xA3) {
-                has_braille = true;
-                break;
+    try std.testing.expectEqual(@max(left_rows.items.len, right_rows.items.len), card.items.len);
+    for (0..card.items.len) |r| {
+        // Each side's row r renders inside card row r (left field, gap,
+        // right field), so a solid mark row is a byte substring of its own
+        // card row: every row sits at its own index, including the rows
+        // around a blank, rather than shifting up into a dropped blank
+        // (the old inline copy dropped blanks, compressing the logo).
+        if (r < left_rows.items.len and left_rows.items[r].len > 0)
+            try std.testing.expect(std.mem.indexOf(u8, card.items[r], left_rows.items[r]) != null);
+        if (r < right_rows.items.len and right_rows.items[r].len > 0)
+            try std.testing.expect(std.mem.indexOf(u8, card.items[r], right_rows.items[r]) != null);
+        // An interior blank renders as blank cells, not as a dropped row:
+        // the first left_width CELLS of its card row are all spaces. Walk
+        // cells, not bytes — braille is 3 bytes per cell, so a byte prefix
+        // would lie. Under the old dropping behavior this slot holds the
+        // next solid row (braille first) and the walk fails.
+        if (r < left_rows.items.len and left_rows.items[r].len == 0 and r > 0 and r + 1 < left_rows.items.len) {
+            var cells: usize = 0;
+            var bi: usize = 0;
+            while (bi < card.items[r].len and cells < left_width) {
+                const d = decode(card.items[r], bi);
+                try std.testing.expect(d.cp == ' ');
+                cells += cellWidth(d.cp);
+                bi += d.len;
             }
-        }
-        if (has_braille) {
-            seen_art = true;
-        } else if (seen_art) {
-            blank_inside = true;
+            try std.testing.expectEqual(left_width, cells);
         }
     }
-    try std.testing.expect(blank_inside);
 }
+
+// (hasBraille above; the old inline scan documented the E2 ranges here.)
 
 test "dark logo ink is filtered for terminal contrast" {
     // Near-black (xterm 16) is dropped, readable red kept, resets pass
@@ -1017,6 +1146,94 @@ test "dark logo ink is filtered for terminal contrast" {
     try std.testing.expect(isDarkXterm(16));
     try std.testing.expect(!isDarkXterm(196));
     try std.testing.expect(!isDarkXterm(226));
+    // Light band: white and bright yellow inherit ink; pure red keeps it.
+    try std.testing.expect(isLightXterm(231));
+    try std.testing.expect(isLightXterm(226));
+    try std.testing.expect(!isLightXterm(196));
+    try std.testing.expect(!isLightXterm(16));
     try std.testing.expectEqual(@as(?u8, 196), parseXtermIndex("\x1b[38;5;196m"));
     try std.testing.expect(parseXtermIndex("\x1b[0m") == null);
+}
+
+test "art html band-passes extremes to page ink" {
+    // White (231) and near-black (16) emit plain glyphs; red (196) spans.
+    const esc = struct {
+        fn f(w: *std.Io.Writer, b: u8) !void {
+            try w.writeByte(b);
+        }
+    }.f;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeArtLineHtml(&out.writer, "\x1b[38;5;231mW\x1b[0m\x1b[38;5;196mR\x1b[0m\x1b[38;5;16mB\x1b[0m", esc);
+    const got = try out.toOwnedSlice();
+    defer std.testing.allocator.free(got);
+    try std.testing.expect(std.mem.indexOf(u8, got, "<span style=\"color:rgb(255,0,0)\">R</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "W") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "231") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got, ",0,0)\">B") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\x1b[") == null);
+    _ = try std.unicode.Utf8View.init(got);
+}
+
+test "degenerate widths cannot wrap or hang" {
+    // inner < 2 used to wrap `inner - 2` to ~2^64 (giant write / OOM).
+    for ([_]usize{ 0, 1 }) |inner| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        var table = Table{ .writer = &out.writer, .inner = inner, .color = false };
+        try spacerRow(&out.writer, inner);
+        try table.row("Final", null);
+        try table.rule(.top);
+        const got = try out.toOwnedSlice();
+        defer std.testing.allocator.free(got);
+        try std.testing.expect(got.len < 64);
+        _ = try std.unicode.Utf8View.init(got);
+    }
+}
+
+test "wrapLines splits at word boundaries within width" {
+    const lines = try wrapLines(std.testing.allocator, "0-0, 1 out, bases empty Cristopher Sanchez vs Yordan Alvarez", 52);
+    defer {
+        for (lines) |line| std.testing.allocator.free(line);
+        std.testing.allocator.free(lines);
+    }
+    try std.testing.expect(lines.len >= 2);
+    for (lines) |line| {
+        try std.testing.expect(textCells(line) <= 52);
+        try std.testing.expect(line.len <= 52);
+        try std.testing.expect(std.mem.indexOf(u8, line, "…") == null);
+    }
+    // Rejoining with spaces restores the input verbatim: no word lost.
+    var joined: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer joined.deinit();
+    for (lines, 0..) |line, i| {
+        if (i > 0) try joined.writer.writeByte(' ');
+        try joined.writer.writeAll(line);
+    }
+    const flat = try joined.toOwnedSlice();
+    defer std.testing.allocator.free(flat);
+    try std.testing.expectEqualStrings("0-0, 1 out, bases empty Cristopher Sanchez vs Yordan Alvarez", flat);
+}
+
+test "wrapLines fits short input on one line and hard-breaks long words" {
+    const one = try wrapLines(std.testing.allocator, "2-2, 2 out", 52);
+    defer {
+        for (one) |line| std.testing.allocator.free(line);
+        std.testing.allocator.free(one);
+    }
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqualStrings("2-2, 2 out", one[0]);
+    const broken = try wrapLines(std.testing.allocator, "supercalifragilisticexpialidocious", 10);
+    defer {
+        for (broken) |line| std.testing.allocator.free(line);
+        std.testing.allocator.free(broken);
+    }
+    try std.testing.expect(broken.len > 1);
+    for (broken) |line| {
+        try std.testing.expect(textCells(line) <= 10);
+        try std.testing.expect(line.len <= 10);
+    }
+    const empty = try wrapLines(std.testing.allocator, "", 52);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
 }

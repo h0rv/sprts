@@ -117,11 +117,30 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             status = .ok;
             try respond(request, try server_app.spec.docsHtml(arena), .html, .ok, commonHeaders());
         },
+        .llms => {
+            status = .ok;
+            try respond(request, try server_app.spec.llmsTxt(arena), .text, .ok, commonHeaders());
+        },
+        .favicon => {
+            // Static bytes with their own content type (not a Format:
+            // respond() only maps text/html/json).
+            status = .ok;
+            var fav_headers: [3]std.http.Header = undefined;
+            fav_headers[0] = .{ .name = "content-type", .value = "image/svg+xml" };
+            fav_headers[1] = .{ .name = "cache-control", .value = "public, max-age=86400" };
+            fav_headers[2] = .{ .name = "x-content-type-options", .value = "nosniff" };
+            try request.respond(server_app.render.favicon_svg, .{ .status = status, .extra_headers = fav_headers[0..] });
+        },
         .home => |home_route| {
             status = .ok;
-            const day = try server_app.tz.resolveDay(arena, null, now_s, zone);
-            const boards = try adapter.fetchAll(arena, day);
-            defer server_app.provider.EspnAdapter.releaseAll(boards);
+            // Explicit ?date wins verbatim via tz.resolveDay (relative
+            // tokens ride the request zone); missing ?date is today.
+            // Boards come from the shared per-league cache entries (same
+            // as /all and the single-board route): fetch-once-per-window
+            // with the live/final TTL split, not 20 fresh upstream
+            // fetches per hit. Outages degrade to links (null boards).
+            const day = try server_app.tz.resolveDay(arena, home_route.date, now_s, zone);
+            const boards = try adapter.fetchAllCached(arena, cache, day, cache.now());
             const color = home_route.color orelse color_default;
             const body = switch (format) {
                 .text => if (home_route.oneline)
@@ -180,7 +199,7 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                         try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
                         return;
                     };
-                    const body = try server_app.render.textWithZone(arena, board_once, score_route.color orelse color_default, score_route.width, score_route.height, zone);
+                    const body = try server_app.render.textWithZoneArt(arena, board_once, score_route.color orelse color_default, score_route.width, score_route.height, zone, score_route.art);
                     try respond(request, body, format, .ok, commonHeaders());
                     return;
                 }
@@ -202,17 +221,19 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 cache_state = "n/a";
                 status = .ok;
                 const body = switch (format) {
-                    .text => try server_app.render.textWithZone(arena, board, score_route.color orelse color_default, score_route.width, score_route.height, zone),
-                    .html => try server_app.render.scoreHtmlWithZone(arena, board, score_route.width, score_route.height, zone),
+                    .text => try server_app.render.textWithZoneArt(arena, board, score_route.color orelse color_default, score_route.width, score_route.height, zone, score_route.art),
+                    .html => try server_app.render.scoreHtmlWithZoneArtMtime(arena, board, score_route.width, score_route.height, zone, score_route.art, now_s),
                     .json => try server_app.render.json(arena, board),
                 };
                 try respond(request, body, format, .ok, commonHeaders());
                 return;
             }
-            const key: server_app.native_cache.Key = .{ .board = .{ .slug = slug, .day = day } };
+            // TTL variants resolve inside getOrFetchBoard: liveness is only
+            // known post-fetch, so both the live (10s) and final (30s)
+            // entries are probed before fetching.
             var fetch_ctx = BoardFetchCtx{ .adapter = adapter, .league = league, .day = day };
             const start = std.Io.Clock.Timestamp.now(io, .awake);
-            const cached = cache.getOrFetch(arena, key, cache.now(), &fetch_ctx, fetchBoardPayload) catch |err| {
+            const cached = cache.getOrFetchBoard(arena, slug, day, cache.now(), &fetch_ctx, fetchBoardPayload) catch |err| {
                 upstream_ms = elapsedMs(start, io);
                 status = .bad_gateway;
                 std.log.warn("ESPN request failed for {s}: {t}", .{ league.slug, err });
@@ -227,8 +248,8 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 .text => if (score_route.oneline)
                     try server_app.help.scoreOneLine(arena, board, score_route.color orelse color_default, score_route.quiet)
                 else
-                    try server_app.render.textWithZone(arena, board, score_route.color orelse color_default, score_route.width, score_route.height, zone),
-                .html => try server_app.render.scoreHtmlWithZone(arena, board, score_route.width, score_route.height, zone),
+                    try server_app.render.textWithZoneArt(arena, board, score_route.color orelse color_default, score_route.width, score_route.height, zone, score_route.art),
+                .html => try server_app.render.scoreHtmlWithZoneArtMtime(arena, board, score_route.width, score_route.height, zone, score_route.art, now_s),
                 .json => try server_app.render.json(arena, board),
             };
             const extra = cacheHeaders(cache_state);
@@ -237,27 +258,19 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
         .all => |all_route| {
             status = .ok;
             const day = try server_app.tz.resolveDay(arena, all_route.date, now_s, zone);
-            const at = cache.now();
-            var sections = try arena.alloc(server_app.digest.DigestSection, core.leagues.all.len);
-            for (&core.leagues.all, 0..) |*league, i| {
-                sections[i] = .{ .league = league };
-                const slug = try server_app.edge_cache.canonicalSlug(arena, league.slug);
-                const key: server_app.native_cache.Key = .{ .board = .{ .slug = slug, .day = day } };
-                var fetch_ctx = BoardFetchCtx{ .adapter = adapter, .league = league, .day = day };
-                if (cache.getOrFetch(arena, key, at, &fetch_ctx, fetchBoardPayload)) |cached| {
-                    sections[i].board = cached.data.board;
-                } else |_| {
-                    sections[i].board = null;
-                }
-            }
+            // Shared fan-out with home: same per-league cache entries,
+            // fetch-once-per-window across home/board/digest.
+            const results = try adapter.fetchAllCached(arena, cache, day, cache.now());
+            var sections = try arena.alloc(server_app.digest.DigestSection, results.len);
+            for (results, 0..) |result, i| sections[i] = .{ .league = result.league, .board = result.board };
             cache_state = "n/a";
             const color = all_route.color orelse color_default;
             const body = switch (format) {
                 .text => if (all_route.oneline)
-                    try allOneLine(arena, sections, color)
+                    try allOneLine(arena, sections, color, all_route.quiet, zone)
                 else
-                    try server_app.digest.textWithZone(arena, sections, day, color, all_route.width, all_route.height, all_route.quiet, zone),
-                .html => try server_app.digest.htmlWithZone(arena, sections, day, all_route.width, all_route.height, all_route.quiet, zone),
+                    try server_app.digest.textWithZoneArt(arena, sections, day, color, all_route.width, all_route.height, all_route.quiet, zone, all_route.art),
+                .html => try server_app.digest.htmlWithZoneArt(arena, sections, day, all_route.width, all_route.height, all_route.quiet, zone, all_route.art),
                 .json => try server_app.digest.json(arena, sections, day),
             };
             try respond(request, body, format, .ok, commonHeaders());
@@ -269,10 +282,9 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 return;
             };
             const slug = try server_app.edge_cache.canonicalSlug(arena, league.slug);
-            const key: server_app.native_cache.Key = .{ .detail = .{ .slug = slug, .id = game_route.id } };
             var fetch_ctx = DetailFetchCtx{ .adapter = adapter, .league = league, .id = game_route.id };
             const start = std.Io.Clock.Timestamp.now(io, .awake);
-            const cached = cache.getOrFetch(arena, key, cache.now(), &fetch_ctx, fetchDetailPayload) catch |err| switch (err) {
+            const cached = cache.getOrFetchDetail(arena, slug, game_route.id, cache.now(), &fetch_ctx, fetchDetailPayload) catch |err| switch (err) {
                 error.GameNotFound => {
                     upstream_ms = elapsedMs(start, io);
                     status = .not_found;
@@ -298,11 +310,143 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 try server_app.detail_view.renderTextOneLine(arena, game_detail, game_route.color orelse color_default, game_route.quiet)
             else switch (format) {
                 .text => try server_app.detail_view.renderText(arena, game_detail, game_route.color orelse color_default, game_route.width, game_route.height),
-                .html => try server_app.detail_view.detailHtml(arena, game_detail, game_route.width, game_route.height),
+                .html => try server_app.detail_view.detailHtmlMtime(arena, game_detail, game_route.width, game_route.height, now_s),
                 .json => try server_app.detail_view.json(arena, game_detail),
             };
             const extra = cacheHeaders(cache_state);
             try respond(request, body, format, .ok, &extra);
+        },
+        .today => |today_route| {
+            // Human shortcut: resolve the team's game today, then redirect
+            // to its canonical address (game id, or the team page when no
+            // game today). Fresh-only, no-store, no query carried over.
+            const league = core.leagues.find(today_route.league) orelse {
+                status = .not_found;
+                try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
+                return;
+            };
+            const view = server_app.provider.fetchTeam(adapter, arena, league, today_route.abbr) catch |err| switch (err) {
+                error.TeamNotFound => {
+                    status = .not_found;
+                    try respondError(arena, request, "unknown team; see /api/v1/leagues", format, .not_found);
+                    return;
+                },
+                else => {
+                    status = .bad_gateway;
+                    std.log.warn("ESPN team request failed for {s}/{s}: {t}", .{ league.slug, today_route.abbr, err });
+                    try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
+                    return;
+                },
+            };
+            const dest = if (core.schedule.findTodayGame(view)) |game|
+                if (today_route.api)
+                    try std.fmt.allocPrint(arena, "/api/v1/{s}/{s}", .{ league.slug, game.id })
+                else
+                    try std.fmt.allocPrint(arena, "/{s}/{s}", .{ league.slug, game.id })
+            else if (today_route.api)
+                try std.fmt.allocPrint(arena, "/api/v1/{s}/{s}", .{ league.slug, today_route.abbr })
+            else
+                try std.fmt.allocPrint(arena, "/{s}/{s}", .{ league.slug, today_route.abbr });
+            defer arena.free(dest);
+            status = .found;
+            const redirect_body = try std.fmt.allocPrint(arena, "{s}\n", .{dest});
+            defer arena.free(redirect_body);
+            const redirect_headers = [_]std.http.Header{
+                .{ .name = "location", .value = dest },
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            };
+            try request.respond(redirect_body, .{ .status = status, .extra_headers = &redirect_headers });
+        },
+        .date_alias => |alias| {
+            // Human game alias, date form: resolve the day (relative tokens
+            // ride the request zone via tz.resolveDay, like the scoreboard),
+            // fetch that board fresh, and redirect to the canonical game id
+            // (alias.n orelse 1 selects among doubleheader same-pair games).
+            // A miss 404s: plain on all-duel days, duel-only hint past them.
+            // Fresh-only, no-store, no query carried over (today-arm parity).
+            const league = core.leagues.find(alias.league) orelse {
+                status = .not_found;
+                try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
+                return;
+            };
+            const day = try server_app.tz.resolveDay(arena, alias.date, now_s, zone);
+            const board = adapter.fetch(arena, league, day) catch |err| {
+                status = .bad_gateway;
+                std.log.warn("ESPN request failed for {s}: {t}", .{ league.slug, err });
+                try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
+                return;
+            };
+            const game = server_app.provider.findGameByMatchupN(board, alias.away, alias.home, alias.n orelse 1) orelse {
+                status = .not_found;
+                const browse = try std.fmt.allocPrint(arena, "/{s}?date={s}", .{ league.slug, day });
+                defer arena.free(browse);
+                try respondError(arena, request, try server_app.provider.aliasMissMessage(arena, board, browse), format, .not_found);
+                return;
+            };
+            const dest = try std.fmt.allocPrint(arena, "/{s}/{s}", .{ league.slug, game.id });
+            defer arena.free(dest);
+            status = .found;
+            const redirect_body = try std.fmt.allocPrint(arena, "{s}\n", .{dest});
+            defer arena.free(redirect_body);
+            const redirect_headers = [_]std.http.Header{
+                .{ .name = "location", .value = dest },
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            };
+            try request.respond(redirect_body, .{ .status = status, .extra_headers = &redirect_headers });
+        },
+        .week_alias => |alias| {
+            // Human game alias, week form (football only): fetch the week's
+            // board with NO dates param (ESPN resolves the week alone;
+            // sending dates alongside empties the slate), verify the response
+            // season year against the URL season (ESPN ignores unknown season
+            // params — a mismatch 404s, never misleads), and redirect to the
+            // canonical game id. Fresh-only, no-store (today-arm parity).
+            const league = core.leagues.find(alias.league) orelse {
+                status = .not_found;
+                try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
+                return;
+            };
+            if (!std.mem.eql(u8, league.sport, "Football")) {
+                status = .not_found;
+                try respondError(arena, request, "week games are football-only", format, .not_found);
+                return;
+            }
+            const season = std.fmt.parseInt(u16, alias.season, 10) catch {
+                status = .not_found;
+                try respondError(arena, request, "game not found", format, .not_found);
+                return;
+            };
+            const week_board = adapter.fetchWeekBoard(arena, league, alias.season, alias.week) catch |err| {
+                status = .bad_gateway;
+                std.log.warn("ESPN week request failed for {s}: {t}", .{ league.slug, err });
+                try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
+                return;
+            };
+            if (week_board.season_year == null or week_board.season_year.? != season) {
+                status = .not_found;
+                try respondError(arena, request, "game not found", format, .not_found);
+                return;
+            }
+            const game = server_app.provider.findGameByMatchupN(week_board.board, alias.away, alias.home, alias.n orelse 1) orelse {
+                status = .not_found;
+                const browse = try std.fmt.allocPrint(arena, "/{s}?week={d}", .{ league.slug, alias.week });
+                defer arena.free(browse);
+                try respondError(arena, request, try server_app.provider.aliasMissMessage(arena, week_board.board, browse), format, .not_found);
+                return;
+            };
+            const dest = try std.fmt.allocPrint(arena, "/{s}/{s}", .{ league.slug, game.id });
+            defer arena.free(dest);
+            status = .found;
+            const redirect_body = try std.fmt.allocPrint(arena, "{s}\n", .{dest});
+            defer arena.free(redirect_body);
+            const redirect_headers = [_]std.http.Header{
+                .{ .name = "location", .value = dest },
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            };
+            try request.respond(redirect_body, .{ .status = status, .extra_headers = &redirect_headers });
         },
         .team => |team_route| {
             const league = core.leagues.find(team_route.league) orelse {
@@ -338,8 +482,8 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 .text => if (team_route.oneline)
                     try server_app.team_view.renderTextOneLine(arena, view, team_route.color orelse color_default, team_route.quiet)
                 else
-                    try server_app.team_view.renderText(arena, view, team_route.color orelse color_default, team_route.width, team_route.height),
-                .html => try server_app.team_view.teamHtml(arena, view, league.slug, team_route.width, team_route.height),
+                    try server_app.team_view.renderTextArt(arena, view, team_route.color orelse color_default, team_route.width, team_route.height, team_route.art),
+                .html => try server_app.team_view.teamHtmlArt(arena, view, league.slug, team_route.width, team_route.height, team_route.art),
                 .json => try server_app.team_view.renderJson(arena, view),
             };
             const extra = cacheHeaders(cache_state);
@@ -382,46 +526,59 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             const extra = cacheHeaders(cache_state);
             try respond(request, body, format, .ok, &extra);
         },
+        .teams => |teams_route| {
+            // JSON-only endpoint (no text/HTML twin): the team list is a
+            // picker payload for JSON clients, and no text table exists
+            // for it — so the human path serves the same JSON body.
+            const league = core.leagues.find(teams_route.league) orelse {
+                status = .not_found;
+                try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
+                return;
+            };
+            const slug = try server_app.edge_cache.canonicalSlug(arena, league.slug);
+            const key: server_app.native_cache.Key = .{ .teams = .{ .slug = slug } };
+            var fetch_ctx = TeamsFetchCtx{ .adapter = adapter, .league = league };
+            const start = std.Io.Clock.Timestamp.now(io, .awake);
+            const cached = cache.getOrFetch(arena, key, cache.now(), &fetch_ctx, fetchTeamsPayload) catch |err| {
+                upstream_ms = elapsedMs(start, io);
+                status = .bad_gateway;
+                std.log.warn("ESPN teams request failed for {s}: {t}", .{ league.slug, err });
+                try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
+                return;
+            };
+            upstream_ms = if (cached.outcome == .hit) 0 else elapsedMs(start, io);
+            cache_state = @tagName(cached.outcome);
+            status = .ok;
+            const body = try server_app.render.teamsJson(arena, cached.data.teams);
+            const extra = cacheHeaders(cache_state);
+            try respond(request, body, .json, .ok, &extra);
+        },
     }
 }
 
 /// `/all?0`: every game in the digest, one per line, across leagues.
-/// Same per-game shape as `render.homeOneLine`; idle/unavailable leagues
-/// emit nothing; empty digest is a single `No games scheduled.` line.
-fn allOneLine(arena: std.mem.Allocator, sections: []const server_app.digest.DigestSection, color: bool) ![]u8 {
-    _ = color;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    errdefer out.deinit();
-    var any = false;
-    for (sections) |section| {
-        const board = section.board orelse continue;
-        for (board.games) |game| {
-            const first = if (game.participants.len >= 1) game.participants[0] else null;
-            const second = if (game.participants.len >= 2) game.participants[1] else null;
-            if (first != null and second != null) {
-                const away, const home_team = if (std.mem.eql(u8, second.?.home_away orelse "", "home"))
-                    .{ first.?, second.? }
-                else
-                    .{ second.?, first.? };
-                if (away.score.len > 0 or home_team.score.len > 0) {
-                    try out.writer.print("{s} {s} {s} @ {s} {s}  {s}\n", .{
-                        section.league.slug, board.date, away.abbreviation, away.score, home_team.abbreviation, home_team.score,
-                    });
-                } else {
-                    try out.writer.print("{s} {s} {s} @ {s}  {s}\n", .{
-                        section.league.slug, board.date, away.abbreviation, home_team.abbreviation, game.status,
-                    });
-                }
-            } else if (game.name.len > 0) {
-                try out.writer.print("{s} {s} {s}  {s}\n", .{ section.league.slug, board.date, game.name, game.status });
-            } else {
-                continue;
-            }
-            any = true;
-        }
-    }
-    if (!any) try out.writer.writeAll("No games scheduled.\n");
-    return out.toOwnedSlice();
+///
+/// Shared composer: digest sections adapt trivially to
+/// `provider.LeagueResult` (same `league` + `board` fields) and render
+/// through `render.homeOneLineWithZone` — the exact composer the worker
+/// `serveAll` one-line branch uses, so both serve paths emit byte-identical
+/// lines: homeOneLine per-game shape, `M/D ZONE` labels, status plus winner
+/// check on scored duels, both-sides home/away resolution. `?0` carries no
+/// header/footer by construction (same as `/?0`), so `quiet` selects
+/// nothing and both modes render identically. Idle/unavailable leagues emit
+/// nothing; an empty digest is a single `No games scheduled.` line.
+fn allOneLine(
+    arena: std.mem.Allocator,
+    sections: []const server_app.digest.DigestSection,
+    color: bool,
+    quiet: bool,
+    zone: server_app.tz.Zone,
+) ![]u8 {
+    _ = quiet;
+    const results = try arena.alloc(server_app.provider.LeagueResult, sections.len);
+    defer arena.free(results);
+    for (sections, 0..) |section, i| results[i] = .{ .league = section.league, .board = section.board };
+    return server_app.render.homeOneLineWithZone(arena, results, color, zone);
 }
 
 /// Compact route label for the per-request log line. Boards, details, and
@@ -431,7 +588,9 @@ fn routeLabel(arena: std.mem.Allocator, route: server_app.router.Route) ![]u8 {
         .health => arena.dupe(u8, "health"),
         .openapi => arena.dupe(u8, "openapi"),
         .docs => arena.dupe(u8, "docs"),
-        .home => arena.dupe(u8, "home"),
+        .llms => arena.dupe(u8, "llms"),
+        .favicon => arena.dupe(u8, "favicon"),
+        .home => |r| std.fmt.allocPrint(arena, "home/{s}", .{r.date orelse "today"}),
         .leagues => arena.dupe(u8, "leagues"),
         .bad_date => arena.dupe(u8, "bad_date"),
         .not_found => arena.dupe(u8, "not_found"),
@@ -440,7 +599,11 @@ fn routeLabel(arena: std.mem.Allocator, route: server_app.router.Route) ![]u8 {
         .all => |r| std.fmt.allocPrint(arena, "all/{s}", .{r.date orelse "today"}),
         .game => |r| std.fmt.allocPrint(arena, "detail/{s}/{s}", .{ r.league, r.id }),
         .team => |r| std.fmt.allocPrint(arena, "team/{s}/{s}", .{ r.league, r.abbr }),
+        .today => |r| std.fmt.allocPrint(arena, "today/{s}/{s}", .{ r.league, r.abbr }),
+        .date_alias => |r| std.fmt.allocPrint(arena, "date-alias/{s}/{s}", .{ r.league, r.date }),
+        .week_alias => |r| std.fmt.allocPrint(arena, "week-alias/{s}/{s}", .{ r.league, r.season }),
         .standings => |r| std.fmt.allocPrint(arena, "standings/{s}", .{r.league}),
+        .teams => |r| std.fmt.allocPrint(arena, "teams/{s}", .{r.league}),
     };
 }
 
@@ -455,6 +618,7 @@ const BoardFetchCtx = struct { adapter: server_app.provider.EspnAdapter, league:
 const DetailFetchCtx = struct { adapter: server_app.provider.EspnAdapter, league: *const core.leagues.League, id: []const u8 };
 const TeamFetchCtx = struct { adapter: server_app.provider.EspnAdapter, league: *const core.leagues.League, abbr: []const u8 };
 const StandingsFetchCtx = struct { adapter: server_app.provider.EspnAdapter, league: *const core.leagues.League };
+const TeamsFetchCtx = struct { adapter: server_app.provider.EspnAdapter, league: *const core.leagues.League };
 
 fn fetchBoardPayload(ctx: *anyopaque, arena: std.mem.Allocator) anyerror!server_app.native_cache.Data {
     const c: *BoardFetchCtx = @ptrCast(@alignCast(ctx));
@@ -474,6 +638,11 @@ fn fetchTeamPayload(ctx: *anyopaque, arena: std.mem.Allocator) anyerror!server_a
 fn fetchStandingsPayload(ctx: *anyopaque, arena: std.mem.Allocator) anyerror!server_app.native_cache.Data {
     const c: *StandingsFetchCtx = @ptrCast(@alignCast(ctx));
     return .{ .standings = try server_app.provider.fetchStandings(c.adapter, arena, c.league) };
+}
+
+fn fetchTeamsPayload(ctx: *anyopaque, arena: std.mem.Allocator) anyerror!server_app.native_cache.Data {
+    const c: *TeamsFetchCtx = @ptrCast(@alignCast(ctx));
+    return .{ .teams = try server_app.provider.fetchTeams(c.adapter, arena, c.league) };
 }
 
 /// Success headers for cached routes: the shared cache headers plus the
@@ -514,7 +683,7 @@ fn serveSse(
     const stream = server_app.stream;
     const color = score_route.color orelse color_default;
     const day_owned = try arena.dupe(u8, day);
-    const key = try stream.subKey(arena, league.slug, day_owned, color, score_route.width, score_route.height);
+    const key = try stream.subKey(arena, league.slug, day_owned, color, score_route.width, score_route.height, score_route.art);
 
     // Fetch before opening the stream: an unavailable upstream still gets
     // the normal single 502 instead of an empty SSE body.
@@ -539,8 +708,8 @@ fn serveSse(
         },
     });
 
-    const initial_text = try server_app.render.textWithZone(arena, initial, color, score_route.width, score_route.height, zone);
-    const initial_frame = try stream.frame(arena, initial_text);
+    const initial_text = try server_app.render.textWithZoneArt(arena, initial, color, score_route.width, score_route.height, zone, score_route.art);
+    const initial_frame = try stream.frameWithMtime(arena, initial_text, adapter.clock(io));
     body_writer.writer.writeAll(initial_frame) catch return;
     // Two-stage flush: the inner writer buffers up to 16KB before emitting
     // a chunk (BodyWriter.flush only flushes the socket side), so drain it
@@ -626,8 +795,8 @@ fn serveSse(
                 };
                 const current = stream.fingerprint(board);
                 const next_interval = stream.pollIntervalSec(board);
-                const body = server_app.render.textWithZone(poll_arena, board, color, score_route.width, score_route.height, zone) catch continue;
-                const event = stream.frame(poll_arena, body) catch continue;
+                const body = server_app.render.textWithZoneArt(poll_arena, board, color, score_route.width, score_route.height, zone, score_route.art) catch continue;
+                const event = stream.frameWithMtime(poll_arena, body, now_s) catch continue;
                 {
                     subscriber_mutex.lockUncancelable(io);
                     defer subscriber_mutex.unlock(io);
@@ -687,4 +856,160 @@ fn commonHeaders() []const std.http.Header {
         .{ .name = "vary", .value = "accept" },
         .{ .name = "x-content-type-options", .value = "nosniff" },
     };
+}
+
+test "all?0 shares the home one-line shape with zone labels" {
+    const arena = std.testing.allocator;
+    const mlb = core.leagues.find("mlb").?;
+    const sections = [_]server_app.digest.DigestSection{.{
+        .league = mlb,
+        .board = .{
+            .league = "mlb",
+            .league_name = "MLB",
+            .date = "2026-09-06",
+            .source = "test",
+            .games = &.{
+                .{
+                    .id = "1",
+                    .name = "",
+                    .starts_at = "2026-09-06T17:00Z",
+                    .state = "post",
+                    .status = "Final",
+                    .participants = &.{
+                        .{ .id = "a", .name = "Away Club", .abbreviation = "AWY", .score = "2", .winner = false, .home_away = "away" },
+                        .{ .id = "h", .name = "Home Club", .abbreviation = "HME", .score = "5", .winner = true, .home_away = "home" },
+                    },
+                },
+            },
+        },
+    }};
+    const lines = try allOneLine(arena, &sections, false, false, .et);
+    defer arena.free(lines);
+    // M/D ZONE label, never the raw board date; status plus the winner
+    // check survive on a scored duel.
+    try std.testing.expect(std.mem.indexOf(u8, lines, "mlb 9/6 ET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "2026-09-06") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "Final AWY 2 @ HME 5 ✓") != null);
+
+    const utc = try allOneLine(arena, &sections, false, false, .utc);
+    defer arena.free(utc);
+    try std.testing.expect(std.mem.indexOf(u8, utc, "mlb 9/6 UTC") != null);
+}
+
+test "all?0 resolves home and away checking both sides" {
+    const arena = std.testing.allocator;
+    const mlb = core.leagues.find("mlb").?;
+    const sections = [_]server_app.digest.DigestSection{.{
+        .league = mlb,
+        .board = .{
+            .league = "mlb",
+            .league_name = "MLB",
+            .date = "2026-09-06",
+            .source = "test",
+            .games = &.{
+                .{
+                    .id = "1",
+                    .name = "",
+                    .starts_at = "2026-09-06T17:00Z",
+                    .state = "post",
+                    .status = "Final",
+                    .participants = &.{
+                        .{ .id = "a", .name = "Away Club", .abbreviation = "AWY", .score = "2", .winner = false, .home_away = "away" },
+                        .{ .id = "h", .name = "Home Club", .abbreviation = "HME", .score = "5", .winner = true },
+                    },
+                },
+            },
+        },
+    }};
+    // Away marked first, home side unmarked: checking only the second side
+    // flips the duel to `HME 5 @ AWY 2`.
+    const lines = try allOneLine(arena, &sections, false, false, .et);
+    defer arena.free(lines);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "AWY 2 @ HME 5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "HME 5 @ AWY 2") == null);
+}
+
+test "all?0 counts every game it prints" {
+    const arena = std.testing.allocator;
+    const mlb = core.leagues.find("mlb").?;
+    const sections = [_]server_app.digest.DigestSection{.{
+        .league = mlb,
+        .board = .{
+            .league = "mlb",
+            .league_name = "MLB",
+            .date = "2026-09-06",
+            .source = "test",
+            .games = &.{
+                .{
+                    .id = "1",
+                    .name = "",
+                    .starts_at = "2026-09-06T17:00Z",
+                    .state = "pre",
+                    .status = "Scheduled",
+                    .participants = &.{
+                        .{ .id = "s", .name = "Solo Club", .abbreviation = "SOLO", .score = "", .winner = false },
+                    },
+                },
+            },
+        },
+    }};
+    // A one-participant, nameless game fell into the old trailing
+    // else-continue without setting the shown flag and printed a false
+    // `No games scheduled.` for a non-empty digest.
+    const lines = try allOneLine(arena, &sections, false, false, .et);
+    defer arena.free(lines);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "SOLO") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "No games scheduled.") == null);
+}
+
+test "all?0 quiet is moot and color toggles ANSI" {
+    const arena = std.testing.allocator;
+    const mlb = core.leagues.find("mlb").?;
+    const sections = [_]server_app.digest.DigestSection{.{
+        .league = mlb,
+        .board = .{
+            .league = "mlb",
+            .league_name = "MLB",
+            .date = "2026-09-06",
+            .source = "test",
+            .games = &.{
+                .{
+                    .id = "1",
+                    .name = "",
+                    .starts_at = "2026-09-06T17:00Z",
+                    .state = "in",
+                    .status = "Top 7th",
+                    .participants = &.{
+                        .{ .id = "a", .name = "Away Club", .abbreviation = "AWY", .score = "0", .winner = false, .home_away = "away" },
+                        .{ .id = "h", .name = "Home Club", .abbreviation = "HME", .score = "3", .winner = false, .home_away = "home" },
+                    },
+                },
+            },
+        },
+    }};
+    // ?0 carries no header/footer (/?0 parity), so quiet selects nothing:
+    // both modes render byte-identically.
+    const loud = try allOneLine(arena, &sections, false, false, .et);
+    defer arena.free(loud);
+    const hushed = try allOneLine(arena, &sections, false, true, .et);
+    defer arena.free(hushed);
+    try std.testing.expectEqualStrings(loud, hushed);
+    try std.testing.expect(std.mem.indexOf(u8, loud, "\x1b[") == null);
+    const colored = try allOneLine(arena, &sections, true, false, .et);
+    defer arena.free(colored);
+    try std.testing.expect(std.mem.indexOf(u8, colored, "\x1b[") != null);
+}
+
+test "all?0 empty digest and idle leagues" {
+    const arena = std.testing.allocator;
+    const mlb = core.leagues.find("mlb").?;
+    const empty = try allOneLine(arena, &[_]server_app.digest.DigestSection{}, false, false, .et);
+    defer arena.free(empty);
+    try std.testing.expectEqualStrings("No games scheduled.\n", empty);
+    // Unavailable leagues (null board) emit nothing but still land on the
+    // empty line instead of a blank body.
+    const idle = [_]server_app.digest.DigestSection{.{ .league = mlb }};
+    const idle_lines = try allOneLine(arena, &idle, false, false, .et);
+    defer arena.free(idle_lines);
+    try std.testing.expectEqualStrings("No games scheduled.\n", idle_lines);
 }

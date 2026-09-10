@@ -77,8 +77,12 @@ pub const ApiSpec = z.Spec(.{
     z.endpoint(.GET, "/api/v1/all", .{
         .operation_id = "getAll",
         .summary = "Scores for all leagues and date",
-        .description = "Multi-league digest for one date: one Scoreboard per league in league order; " ++
-            "unavailable leagues render as zero-game boards (see digest.DigestJson). " ++
+        .description = "Multi-league digest for one date: one Scoreboard per league in league order. " ++
+            "Outages degrade additively, never by shape change: a failed league renders as a zero-game " ++
+            "board with its slug in the top-level degraded list (zero games plus absent-from-degraded " ++
+            "means off-day; present means outage, retry later; see digest.DigestJson). " ++
+            "Game starts_at is UTC ISO-8601; text/HTML headings name the request zone (default ET). " ++
+            "The source field names the upstream host (normally site.api.espn.com). " ++
             "Date-driven only (?date=YYYY-MM-DD, defaults to today); week is NOT fanned out.",
         .query = AllQuery,
         .responses = .{
@@ -93,7 +97,9 @@ pub const ApiSpec = z.Spec(.{
             "framed as data: lines plus blank-line terminators, each event prefixed with the " ++
             "clear-screen escape \\x1b[2J\\x1b[H for in-place redraw, with : ping keepalive comments. " ++
             "Example: curl -N /nba?stream=sse. Text-only; JSON and HTML always return a single response. " ++
-            "Pass ?week=N (strict positive integer; ESPN honors it only for football leagues, otherwise ignored).",
+            "Pass ?week=N (strict positive integer; ESPN honors it only for football leagues, otherwise ignored). " ++
+            "JSON Scoreboard: game starts_at is UTC ISO-8601 while text/HTML headings name the request " ++
+            "zone (default ET); source names the upstream host (normally site.api.espn.com).",
         .path = ScoreboardPath,
         .query = ScoreboardQuery,
         .responses = .{
@@ -108,7 +114,8 @@ pub const ApiSpec = z.Spec(.{
     // is always JSON. Only `date` on the scoreboard/all digest selects data
     // (bad `date` 400 is only possible there); game/team can only miss
     // (404) or lose upstream (502). The digest never 404s or 502s: one
-    // league's outage degrades to a zero-game board entry.
+    // league's outage degrades to a zero-game board entry plus its slug in
+    // the digest `degraded` list.
     z.endpoint(.GET, "/api/v1/{league}/{id}", .{
         .operation_id = "getGame",
         .summary = "One game with linescore and scoring plays",
@@ -143,6 +150,25 @@ pub const ApiSpec = z.Spec(.{
             z.case(.bad_gateway, z.ErrorBody),
         },
     }),
+    // Team-list tab: the picker behind schedule browsing. One ESPN teams
+    // fetch per league (provider order, id/abbrev/name rows); no record —
+    // the teams payload carries none and per-team records would cost one
+    // schedule fetch per team. JSON-only by design: the picker is a
+    // JSON-client affordance with no text table, so both the human path
+    // and the /api/v1/ twin serve the same JSON body. Unknown slugs 404;
+    // upstream failure is 502.
+    z.endpoint(.GET, "/api/v1/{league}/teams", .{
+        .operation_id = "listTeams",
+        .summary = "Team list for one league",
+        .description = "Every member team's id, abbrev, and name in provider order. " ++
+            "JSON-only: the human path serves the same JSON body (no text table exists for a picker).",
+        .path = ScoreboardPath,
+        .responses = .{
+            z.case(.ok, core.schedule.TeamList),
+            z.case(.not_found, z.ErrorBody),
+            z.case(.bad_gateway, z.ErrorBody),
+        },
+    }),
 });
 
 pub fn openApiJson(allocator: std.mem.Allocator) ![]u8 {
@@ -155,6 +181,91 @@ pub fn openApiJson(allocator: std.mem.Allocator) ![]u8 {
 
 /// API reference page (Scalar UI via zchema's docs module, spec served
 /// from `/openapi.json`). Linked from every page footer as `docs`.
+/// Agent-first API surface at `/llms.txt`. Plain text, never ANSI.
+pub fn llmsTxt(allocator: std.mem.Allocator) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll(
+        "sprts - scores in your terminal\n" ++
+            "Provider-neutral sports scores and schedules, ESPN-backed.\n" ++
+            "Plain text by default, HTML with ?format=html, JSON under /api/v1/.\n" ++
+            "\n" ++
+            "Base URL: prod https://sprts.horv.co, local http://localhost:8080. Same paths on both: examples use localhost:8080, swap the host for prod.\n" ++
+            "\n" ++
+            "DOCS\n" ++
+            "  /openapi.json - full API spec, single source of truth\n" ++
+            "  /docs - human API reference\n" ++
+            "  /llms.txt - this file\n" ++
+            "\n" ++
+            "JSON API\n" ++
+            "  GET /api/v1/leagues - List supported leagues. (listLeagues)\n" ++
+            "  GET /api/v1/all - Scores for all leagues and date. params: date=YYYY-MM-DD. degraded lists outage slugs. (getAll)\n" ++
+            "  GET /api/v1/league - Scores for one league and date. params: date=YYYY-MM-DD, week=N football-only. (getScoreboard)\n" ++
+            "  GET /api/v1/league/id - One game with linescore and scoring plays. id digits only. network names the TV broadcaster when ESPN supplies one. (getGame)\n" ++
+            "  GET /api/v1/league/abbr - One team: last result, live game, upcoming schedule. (getTeam)\n" ++
+            "  GET /api/v1/league/standings - Current standings table for one league. (getStandings)\n" ++
+            "  GET /api/v1/league/teams - Team list: id, abbrev, name per team. JSON-only, same body on the human path. (listTeams)\n" ++
+            "\n" ++
+            "NETWORK\n" ++
+            "  Scoreboard games and game detail carry network when ESPN lists broadcasts (first broadcasts[].names entry, geo-feed fallback); null/absent otherwise.\n" ++
+            "\n" ++
+            "DIGITS RULE\n" ++
+            "  Second segment all digits is a game: /mlb/401816828.\n" ++
+            "  Anything else is a team: /mlb/PHI.\n" ++
+            "\n" ++
+            "ALIASES human only, 302 to /{league}/{id} (bare curl prints the stub: use curl -L), no /api/v1/ twins\n" ++
+            "  /{league}/YYYY-MM-DD/{away}-{home}[-N] one game by date and teams: /mlb/2026-09-09/min-det (-2 = doubleheader game 2, 1 = first; today/tomorrow/yesterday also work)\n" ++
+            "  /{league}/YYYY/weekN/{away}-{home}[-N] football-only week game: /nfl/2026/week1/ne-sea\n" ++
+            "  duel-only: no abbr pair matches cards, races, or tournaments (no abbreviations) - that 404 names the day board for the event id\n" ++
+            "\n" ++
+            "TEXT HTML JSON\n" ++
+            "  Text default: curl localhost:8080/mlb\n" ++
+            "  HTML: curl localhost:8080/mlb?format=html\n" ++
+            "  JSON: curl localhost:8080/api/v1/mlb\n" ++
+            "\n" ++
+            "FLAGS text and HTML only, JSON ignores display flags\n" ++
+            "  ?date=YYYY-MM-DD scoreboard day, default today in ET (today/tomorrow/yesterday also work)\n" ++
+            "  ?week=N football-only week selector, ignored elsewhere\n" ++
+            "  ?color=0 color off, ?color=1 color on\n" ++
+            "  ?width=N ?height=N terminal size cap\n" ++
+            "  ?0 one-line per game, text-only\n" ++
+            "  ?art=off strips team-mark art for tofu terminals, anything else art on\n" ++
+            "\n" ++
+            "JSON DIGEST OUTAGES\n" ++
+            "  /api/v1/all never 404s or 502s: a failed league is a zero-game board plus its slug in degraded.\n" ++
+            "  Zero games with the slug absent from degraded is an off-day; present means outage, retry later.\n" ++
+            "  Text /all marks the same leagues unavailable.\n" ++
+            "\n" ++
+            "ZONES SOURCE\n" ++
+            "  starts_at is UTC ISO-8601; text and HTML headings name the request zone, default ET.\n" ++
+            "  no ?date= means today in the request zone (ET unless ?tz= overrides): that ET date can be yesterday where you are, so pin ?date=YYYY-MM-DD to compare days.\n" ++
+            "  source is the upstream host, normally site.api.espn.com.\n" ++
+            "\n" ++
+            "EXAMPLES\n" ++
+            "  curl localhost:8080/mlb\n" ++
+            "  curl localhost:8080/mlb?date=2026-09-06\n" ++
+            "  curl localhost:8080/mlb?format=html\n" ++
+            "  curl localhost:8080/api/v1/leagues\n" ++
+            "  curl localhost:8080/api/v1/all\n" ++
+            "  curl localhost:8080/api/v1/mlb?date=2026-09-06\n" ++
+            "  curl localhost:8080/api/v1/mlb/teams\n" ++
+            "  curl localhost:8080/mlb/401816828?0\n" ++
+            "  curl -L localhost:8080/mlb/2026-09-09/min-det\n" ++
+            "  curl -L localhost:8080/mlb/2026-09-09/min-det-2\n" ++
+            "  curl -L localhost:8080/nfl/2026/week1/ne-sea\n" ++
+            "  curl -L localhost:8080/mlb/PHI/today\n" ++
+            "  curl localhost:8080/openapi.json\n" ++
+            "\n" ++
+            "LEAGUES\n" ++
+            "  ",
+    );
+    for (core.leagues.all, 0..) |league, i| {
+        if (i > 0) try out.writer.writeByte(' ');
+        try out.writer.writeAll(league.slug);
+    }
+    try out.writer.writeAll("\n");
+    return out.toOwnedSlice();
+}
 pub fn docsHtml(allocator: std.mem.Allocator) ![]u8 {
     return z.docsHtml(allocator, .{
         .title = "sprts API",
@@ -171,16 +282,32 @@ const team_view = @import("team_view.zig");
 test "spec emits all five JSON operations" {
     const doc = try openApiJson(std.testing.allocator);
     defer std.testing.allocator.free(doc);
-    for ([_][]const u8{ "listLeagues", "getAll", "getScoreboard", "getGame", "getTeam", "getStandings" }) |id| {
+    for ([_][]const u8{ "listLeagues", "getAll", "getScoreboard", "getGame", "getTeam", "getStandings", "listTeams" }) |id| {
         try std.testing.expect(std.mem.indexOf(u8, doc, id) != null);
     }
-    for ([_][]const u8{ "LeagueList", "DigestJson", "Scoreboard", "DetailGame", "ScheduleTeamView", "LeagueStandings", "ErrorBody" }) |name| {
+    for ([_][]const u8{ "LeagueList", "DigestJson", "Scoreboard", "DetailGame", "ScheduleTeamView", "LeagueStandings", "ScheduleTeamList", "ErrorBody" }) |name| {
         try std.testing.expect(std.mem.indexOf(u8, doc, name) != null);
     }
-    // Digest envelope reuses existing field names only (see digest.DigestJson).
-    for ([_][]const u8{ "\"date\"", "\"leagues\"", "\"schema_version\"" }) |field| {
+    // Digest envelope is Scoreboard shapes plus the additive `degraded`
+    // outage signal (see digest.DigestJson); nothing renamed or removed.
+    for ([_][]const u8{ "\"date\"", "\"leagues\"", "\"schema_version\"", "\"degraded\"" }) |field| {
         try std.testing.expect(std.mem.indexOf(u8, doc, field) != null);
     }
+}
+
+test "llms.txt is plain agent surface with every operation" {
+    const doc = try llmsTxt(std.testing.allocator);
+    defer std.testing.allocator.free(doc);
+    for ([_][]const u8{ "listLeagues", "getAll", "getScoreboard", "getGame", "getTeam", "getStandings", "listTeams" }) |id| {
+        try std.testing.expect(std.mem.indexOf(u8, doc, id) != null);
+    }
+    for ([_][]const u8{ "curl localhost:8080/mlb", "?format=html", "/api/v1/", "/openapi.json", "/docs", "?color=0", "?width", "?height", "?0", "?date=", "?week", "?art=off", "digits", "mlb", "nfl", "Base URL", "listTeams", "network", "/api/v1/league/teams" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, doc, token) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, doc, "\x1b") == null);
+    _ = try std.unicode.Utf8View.init(doc);
+    try std.testing.expect(router.parse("/llms.txt") == .llms);
+    try std.testing.expect(router.parse("/llms.txt?color=0") == .llms);
 }
 
 test "docs page serves the Scalar UI pointed at the spec" {
@@ -204,11 +331,14 @@ test "served openapi.json parses and covers every JSON route" {
     try std.testing.expect(router.parse("/api/v1/mlb/401816828") == .game);
     try std.testing.expect(router.parse("/api/v1/mlb/PHI") == .team);
     try std.testing.expect(router.parse("/api/v1/nfl/standings") == .standings);
+    try std.testing.expect(router.parse("/api/v1/nfl/teams") == .teams);
+    try std.testing.expect(router.parse("/nfl/teams") == .teams);
     try std.testing.expect(router.isJsonTarget("/api/v1/leagues"));
     try std.testing.expect(router.isJsonTarget("/api/v1/all?date=2026-09-06"));
     try std.testing.expect(router.isJsonTarget("/api/v1/mlb/401816828"));
     try std.testing.expect(router.isJsonTarget("/api/v1/mlb/PHI"));
     try std.testing.expect(router.isJsonTarget("/api/v1/nfl/standings"));
+    try std.testing.expect(router.isJsonTarget("/api/v1/nfl/teams"));
     try std.testing.expect(router.parse("/mlb/401816828") == .game);
     try std.testing.expectEqual(router.Format.json, router.formatFor("/mlb/401816828", "application/json"));
 
@@ -229,6 +359,7 @@ test "served openapi.json parses and covers every JSON route" {
         .{ .path = "/api/v1/{league}/{id}", .operation_id = "getGame", .errors = &.{ "404", "502" } },
         .{ .path = "/api/v1/{league}/{abbr}", .operation_id = "getTeam", .errors = &.{ "404", "502" } },
         .{ .path = "/api/v1/{league}/standings", .operation_id = "getStandings", .errors = &.{ "404", "502" } },
+        .{ .path = "/api/v1/{league}/teams", .operation_id = "listTeams", .errors = &.{ "404", "502" } },
     };
     for (cases) |c| {
         try std.testing.expect(paths.get(c.path) != null);
@@ -281,7 +412,8 @@ test "served openapi.json parses and covers every JSON route" {
         }
         try std.testing.expect(saw_date);
     }
-    // Digest envelope shape: existing field names only.
+    // Digest envelope shape: Scoreboard entries plus the additive outage
+    // signal; per-league shapes stay verbatim.
     {
         const schemas = parsed.value.object.get("components").?.object.get("schemas").?.object;
         try std.testing.expect(schemas.get("DigestJson") != null);
@@ -289,6 +421,21 @@ test "served openapi.json parses and covers every JSON route" {
         try std.testing.expect(props.get("schema_version") != null);
         try std.testing.expect(props.get("date") != null);
         try std.testing.expect(props.get("leagues") != null);
+        try std.testing.expect(props.get("degraded") != null);
+    }
+    // The digest description documents the outage signal and the
+    // zone/source contract, so /openapi.json pins them like /llms.txt.
+    {
+        const get = paths.get("/api/v1/all").?.object.get("get").?.object;
+        const desc = get.get("description").?.string;
+        for ([_][]const u8{ "degraded", "off-day", "UTC", "ET", "source" }) |token| {
+            try std.testing.expect(std.mem.indexOf(u8, desc, token) != null);
+        }
+        const board_get = paths.get("/api/v1/{league}").?.object.get("get").?.object;
+        const board_desc = board_get.get("description").?.string;
+        for ([_][]const u8{ "UTC", "ET", "source" }) |token| {
+            try std.testing.expect(std.mem.indexOf(u8, board_desc, token) != null);
+        }
     }
 }
 
@@ -338,4 +485,95 @@ test "all JSON renderers validate in one process" {
     const list_json = try render.leaguesJson(arena);
     try std.testing.expect(std.mem.indexOf(u8, list_json, "\"schema_version\": \"1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, list_json, "\"slug\": \"mlb\"") != null);
+
+    // New additive shapes validate in the same process: a board carrying
+    // the network field plus the team-list picker payload.
+    const net_board: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "9",
+                .name = "",
+                .starts_at = "2026-09-06T17:00Z",
+                .state = "pre",
+                .status = "7:05 PM ET",
+                .participants = &.{},
+                .network = "ESPN",
+            },
+        },
+    };
+    const net_json = try render.json(arena, net_board);
+    try std.testing.expect(std.mem.indexOf(u8, net_json, "\"network\": \"ESPN\"") != null);
+    const teams: core.schedule.TeamList = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .teams = &.{.{ .id = "22", .abbrev = "PHI", .name = "Philadelphia Phillies" }},
+        .source = "test",
+    };
+    const teams_json = try render.teamsJson(arena, teams);
+    try std.testing.expect(std.mem.indexOf(u8, teams_json, "\"schema_version\": \"1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, teams_json, "\"abbrev\": \"PHI\"") != null);
+}
+
+test "llms.txt examples all route" {
+    // Pin the doc to reality: every curl example path must parse to a real
+    // route. The bare /api/v1/ empty-slug address is .not_found, so it must
+    // never appear here again.
+    const doc = try llmsTxt(std.testing.allocator);
+    defer std.testing.allocator.free(doc);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "localhost:8080/api/v1/\n") == null);
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "curl ") == null) continue;
+        const marker = std.mem.indexOf(u8, line, "localhost:8080") orelse continue;
+        const path = std.mem.trim(u8, line[marker + "localhost:8080".len ..], " \t\r");
+        if (path.len == 0) continue;
+        count += 1;
+        try std.testing.expect(router.parse(path) != .not_found);
+    }
+    try std.testing.expect(count >= 8);
+    // Outage and zone/source contracts live in the agent surface too.
+    for ([_][]const u8{ "degraded", "off-day", "UTC", "site.api.espn.com" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, doc, token) != null);
+    }
+}
+
+test "series-tied lines never double the Series prefix" {
+    // Fixture inputs are the exact strings the provider builders emit: the
+    // schedule-derived path already speaks season-series language, while the
+    // ESPN summary path passes playoff wording through verbatim. Detail
+    // views prefix unconditionally, so only the first shape is clean.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base: core.detail.GameDetail = .{
+        .id = "401816828",
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .participants = &.{},
+    };
+    var tied = base;
+    tied.series = "Season series tied 1-1 (game 2 of 4)";
+    const tied_text = try detail_view.renderText(arena, tied, false, null, null);
+    try std.testing.expect(std.mem.indexOf(u8, tied_text, "Series: Season series tied 1-1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tied_text, "Series: Series") == null);
+    // ESPN-verbatim playoff wording still doubles the prefix through the
+    // unconditional "Series: " render; normalizing "Series tied ..." belongs
+    // in provider.summarySeries (out of this lane), pinned here as the repro.
+    var verbatim = base;
+    verbatim.series = "Series tied 1-1 (game 2 of 4)";
+    const verbatim_text = try detail_view.renderText(arena, verbatim, false, null, null);
+    try std.testing.expect(std.mem.indexOf(u8, verbatim_text, "Series: Series tied 1-1") != null);
+    // JSON carries the provider string with no prefix, so it never doubles.
+    const verbatim_json = try detail_view.json(arena, verbatim);
+    try std.testing.expect(std.mem.indexOf(u8, verbatim_json, "Series tied 1-1 (game 2 of 4)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, verbatim_json, "Series: Series") == null);
+    _ = try std.unicode.Utf8View.init(tied_text);
 }

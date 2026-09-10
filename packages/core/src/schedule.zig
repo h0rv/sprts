@@ -37,12 +37,17 @@ pub const GameRef = struct {
     opp_score: []const u8 = "",
     result: []const u8 = "",
     probable: []const u8 = "",
+    /// True when this upcoming game falls on today's Eastern calendar
+    /// day: renderers surface these rows in a top-center Today section
+    /// instead of only inside Next 5. Additive; defaults false.
+    today: bool = false,
 
     pub const jsonschema = .{
         .name = "ScheduleGameRef",
         .description = "One schedule row from the viewed team's perspective.",
         .fields = .{
             .date = .{ .format = "date-time" },
+            .today = .{ .description = "Upcoming game on today's Eastern day; render top-center." },
         },
     };
 };
@@ -73,6 +78,39 @@ pub const TeamView = struct {
     };
 };
 
+/// One entry in a league's team list: ESPN identity only. No record:
+/// the teams endpoint carries none, and per-team records would cost one
+/// schedule fetch per team (N+1) instead of the single list fetch.
+pub const TeamListEntry = struct {
+    id: []const u8,
+    abbrev: []const u8,
+    name: []const u8,
+
+    pub const jsonschema = .{
+        .name = "ScheduleTeamListEntry",
+        .description = "One team's identity in a league team list.",
+    };
+};
+
+/// A league's full team membership in provider order: the picker payload
+/// behind `GET /api/v1/{league}/teams`. One ESPN teams fetch, no
+/// per-team fan-out; empty when the provider lists no teams.
+pub const TeamList = struct {
+    schema_version: []const u8 = "1",
+    league: []const u8,
+    league_name: []const u8,
+    teams: []const TeamListEntry = &.{},
+    source: []const u8 = "",
+
+    pub const jsonschema = .{
+        .name = "ScheduleTeamList",
+        .description = "Team list for one league: identity rows for every member team.",
+        .fields = .{
+            .schema_version = .{ .@"const" = "1" },
+        },
+    };
+};
+
 /// Raw schedule row used by the pure helpers below. The provider builds
 /// these from the ESPN schedule payload (competition level) before mapping
 /// to `GameRef`s.
@@ -94,6 +132,16 @@ pub const Split = struct {
     past: []ScheduleEvent,
     upcoming: []ScheduleEvent,
 };
+
+/// First live game, else first flagged upcoming row (next then extras):
+/// backing for `/{league}/{abbr}/today`. Null when the team has no game
+/// today. Pure scan; the provider flags rows, views render them.
+pub fn findTodayGame(view: TeamView) ?GameRef {
+    if (view.live) |live| return live;
+    for (view.next) |game| if (game.today) return game;
+    for (view.extra_next) |game| if (game.today) return game;
+    return null;
+}
 
 fn datePrefix(date: []const u8) []const u8 {
     return if (date.len >= 10) date[0..10] else date;
@@ -195,6 +243,31 @@ fn testEvent(id: []const u8, date: []const u8, state: []const u8) ScheduleEvent 
     };
 }
 
+test "team list wire shape round-trips with the schema marker" {
+    const list: TeamList = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .teams = &.{
+            .{ .id = "22", .abbrev = "PHI", .name = "Philadelphia Phillies" },
+            .{ .id = "12", .abbrev = "ATL", .name = "Atlanta Braves" },
+        },
+        .source = "test",
+    };
+    var tmp = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer tmp.deinit();
+    const raw = try std.json.Stringify.valueAlloc(tmp.allocator(), list, .{});
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"schema_version\":\"1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"abbrev\":\"PHI\"") != null);
+    const parsed = try std.json.parseFromSliceLeaky(TeamList, tmp.allocator(), raw, .{});
+    try std.testing.expectEqual(@as(usize, 2), parsed.teams.len);
+    try std.testing.expectEqualStrings("22", parsed.teams[0].id);
+    try std.testing.expectEqualStrings("Philadelphia Phillies", parsed.teams[0].name);
+    // Empty membership parses to an empty list, never an error.
+    const empty: TeamList = .{ .league = "mlb", .league_name = "MLB" };
+    try std.testing.expectEqual(@as(usize, 0), empty.teams.len);
+    try std.testing.expectEqualStrings("1", empty.schema_version);
+}
+
 test "splitSchedule partitions past and upcoming around today" {
     const events = [_]ScheduleEvent{
         testEvent("1", "2026-09-04T19:05Z", "post"),
@@ -265,4 +338,26 @@ test "seriesFor finds the contiguous block and counts wins" {
     try std.testing.expectEqual(@as(usize, 1), later.games.len);
 
     try std.testing.expect(seriesFor(&events, "nope") == null);
+}
+
+test "findTodayGame prefers live, then flagged upcoming" {
+    const live = GameRef{ .id = "l", .date = "2026-09-06T19:05Z", .opponent_abbrev = "A", .opponent_name = "A", .home_away = "home", .status = "Top 7th", .state = "in", .result = "1-0 Top 7th" };
+    const base = TeamView{
+        .league = "mlb",
+        .league_name = "MLB",
+        .team = .{ .id = "22", .abbrev = "PHI", .name = "Philadelphia Phillies" },
+        .next = &.{
+            .{ .id = "t", .date = "2026-09-06T23:10Z", .opponent_abbrev = "B", .opponent_name = "B", .home_away = "away", .status = "Scheduled", .state = "pre", .result = "at B", .today = true },
+            .{ .id = "f", .date = "2026-09-08T19:05Z", .opponent_abbrev = "C", .opponent_name = "C", .home_away = "home", .status = "Scheduled", .state = "pre", .result = "vs C" },
+        },
+    };
+    // Live outranks flagged upcoming.
+    var with_live = base;
+    with_live.live = live;
+    try std.testing.expectEqualStrings("l", findTodayGame(with_live).?.id);
+    // Otherwise the first flagged row wins; unflagged views have none.
+    try std.testing.expectEqualStrings("t", findTodayGame(base).?.id);
+    var bare = base;
+    bare.next = &.{base.next[1]};
+    try std.testing.expect(findTodayGame(bare) == null);
 }

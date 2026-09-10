@@ -135,13 +135,24 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
     try section(w, "ROUTES", color);
     try w.writeAll(
         \\  /                              home: every league today, live first
+        \\  /all                           every league one day (same ?date=, ?0)
         \\  /{league}                      scoreboard, e.g. /mlb
         \\  /{league}?date=YYYY-MM-DD      scoreboard for one day
-        \\  /{league}/{id}                 one game (id is all digits)
+        \\  /{league}?week=N               football week only, ignored elsewhere
+        \\  /{league}/{id}                 one game (all digits = game, else team)
         \\  /{league}/{abbr}               one team, e.g. /mlb/phi
+        \\  /{league}/{date}/{away}-{home}[-N] game by date+teams, 302, e.g. /mlb/2026-09-09/min-det (-2 = doubleheader game 2; curl -L)
+        \\  /{league}/{YYYY}/week{N}/{a}-{h}[-N] football week game, 302, e.g. /nfl/2026/week1/ne-sea (curl -L)
+        \\  aliases match two team abbreviations only: cards, races, tournaments without abbrs 404 (browse the day board for the id)
+        \\  /{league}/{abbr}/today        today's game, redirects to it
+        \\  /{league}/standings            current table, no date
+        \\  /{league}/teams                 team list as JSON (no text twin: picker payload)
         \\  /api/v1/leagues                leagues as JSON
         \\  /api/v1/{league}[/{id|abbr}]   same shapes as JSON
+        \\  /api/v1/all, .../standings, .../teams  digest, table, and team list as JSON
         \\  /openapi.json                  API spec
+        \\  /docs                          human API reference
+        \\  /llms.txt                      agent API guide, plain text
         \\  /healthz                       ok
         \\  /:help, /help                  this page (also /{league}/:help)
         \\
@@ -149,14 +160,22 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
     try section(w, "FLAGS (every human route; JSON ignores display flags)", color);
     try w.writeAll(
         \\  color=0|1  width=N (52..200)  height=N (max games)
-        \\  quiet=0|1 (no header/footer)  oneline=0|1 (?0)  format=text|html
-        \\  date=YYYY-MM-DD (scoreboard)  stream=sse (scoreboard text only, curl -N)
+        \\  quiet=0|1 (no header/footer)  oneline=0|1 (?0, text only)  format=text|html
+        \\  date=YYYY-MM-DD|today|tomorrow|yesterday, default today in ET (scoreboard, all)  week=N (football only)
+        \\  stream=sse (scoreboard text only, curl -N)  tz=utc (default et)
+        \\  art=off strips team-mark art (tofu terminals); anything else art on
         \\
     );
     try section(w, "ALIASES (combined ?0pq or split ?0&q; unknown letters ignored)", color);
     try w.writeAll(
         \\  T=color=0  A=color=1  q=quiet  0=oneline
         \\  long flags win (?color=1&T is color on); later alias wins (?T&A is on)
+        \\
+    );
+    try section(w, "LINKS", color);
+    try w.writeAll(
+        \\  text rows print game:/team: links; HTML makes them clickable
+        \\  boards end with prev/next ?date= links
         \\
     );
     try section(w, "LEAGUES", color);
@@ -173,6 +192,11 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
         \\  curl localhost:8080/mlb
         \\  curl 'localhost:8080/mlb?date=2026-09-06'
         \\  curl 'localhost:8080/mlb/401816828?0'
+        \\  curl -L localhost:8080/mlb/2026-09-09/min-det
+        \\  curl -L localhost:8080/mlb/2026-09-09/min-det-2
+        \\  curl -L localhost:8080/nfl/2026/week1/ne-sea
+        \\  curl localhost:8080/all
+        \\  curl localhost:8080/nfl/standings
         \\  curl -N 'localhost:8080/mlb?stream=sse'
         \\
     );
@@ -182,8 +206,8 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
 
 /// `?0` on the help page itself: the whole page as one line per topic.
 fn writeCompactHelp(w: *std.Io.Writer) !void {
-    try w.writeAll("sprts: / /{league} /{league}?date=YYYY-MM-DD /{league}/{id} /{league}/{abbr} /api/v1/... /openapi.json /healthz /:help\n");
-    try w.writeAll("flags: color=0|1 width=N height=N quiet oneline stream=sse format=text|html date=YYYY-MM-DD | aliases T A q 0 (long wins; later alias wins)\n");
+    try w.writeAll("sprts: / /all /{league} /{league}?date=YYYY-MM-DD /{league}?week=N(football) /{league}/{id}(digits=game,else team) /{league}/{abbr} /{league}/{date}/{away}-{home}[-N](redirect, curl -L) /{league}/{YYYY}/week{N}/{away}-{home}[-N](football redirect, curl -L) /{league}/standings /{league}/teams(JSON only) /api/v1/... /openapi.json /docs /llms.txt /healthz /:help\n");
+    try w.writeAll("flags: color=0|1 width=N height=N quiet oneline(?0 text only) stream=sse format=text|html date=YYYY-MM-DD|today|tomorrow|yesterday week=N tz=utc art=off | aliases T A q 0 (long wins; later alias wins)\n");
     try w.writeAll("install: install -m755 tools/sprts ~/.local/bin/sprts\n");
     try w.writeAll("try: curl localhost:8080/mlb\n");
 }
@@ -196,8 +220,7 @@ fn htmlHelp(arena: std.mem.Allocator, route: router.HelpRoute) ![]u8 {
     errdefer out.deinit();
     const w = &out.writer;
     try render.pageHead(w, "sprts help");
-    try w.writeAll("<pre>");
-    try render.escapeInto(w, body);
+    try render.writeEscapedBodyH1(w, body);
     try w.writeAll("</pre><nav><a href=\"/\">leagues</a><a href=\"/openapi.json\">spec</a>");
     try render.closePageWithNav(w);
     return out.toOwnedSlice();
@@ -212,12 +235,13 @@ const HelpDoc = struct {
     schema_version: []const u8 = "1",
     routes: []const HelpEntry,
     flags: []const HelpEntry,
+    links: []const u8,
     install: []const u8,
     examples: []const []const u8,
 };
 
 /// Structured body for `/api/v1/` help targets (JSON by address):
-/// same routes, flags, install line, and examples as the text page.
+/// same routes, flags, links, install line, and examples as the text page.
 fn jsonHelp(arena: std.mem.Allocator) ![]u8 {
     // Validated through the shared `render.validatedJson` gate with the
     // other JSON renderers (see it for why strict zchema validation is
@@ -225,13 +249,22 @@ fn jsonHelp(arena: std.mem.Allocator) ![]u8 {
     return render.validatedJson(HelpDoc, arena, .{
         .routes = &[_]HelpEntry{
             .{ .name = "/", .description = "Home: every league today, live first" },
+            .{ .name = "/all", .description = "Every league one day (same ?date=, ?0)" },
             .{ .name = "/{league}", .description = "Scoreboard, e.g. /mlb" },
             .{ .name = "/{league}?date=YYYY-MM-DD", .description = "Scoreboard for one day" },
-            .{ .name = "/{league}/{id}", .description = "One game (id is all digits)" },
+            .{ .name = "/{league}?week=N", .description = "Football week only, ignored elsewhere" },
+            .{ .name = "/{league}/{id}", .description = "One game (all digits = game, else team)" },
             .{ .name = "/{league}/{abbr}", .description = "One team, e.g. /mlb/phi" },
+            .{ .name = "/{league}/{date}/{away}-{home}", .description = "One game by date and teams, 302 to the game (date or today|tomorrow|yesterday; -N = doubleheader game N, 1 = first; curl -L; duel-only, cards/races 404 with the day board)" },
+            .{ .name = "/{league}/{YYYY}/week{N}/{away}-{home}", .description = "Football week game by teams, 302 to the game (-N = doubleheader game N; curl -L)" },
+            .{ .name = "/{league}/standings", .description = "Current table, no date" },
+            .{ .name = "/{league}/teams", .description = "Team list: id, abbrev, name per team. JSON-only (no text twin: picker payload); the human path serves the same JSON body" },
             .{ .name = "/api/v1/leagues", .description = "Leagues as JSON" },
             .{ .name = "/api/v1/{league}[/{id|abbr}]", .description = "Same shapes as JSON" },
+            .{ .name = "/api/v1/all, .../standings, .../teams", .description = "Digest, table, and team list as JSON" },
             .{ .name = "/openapi.json", .description = "API spec" },
+            .{ .name = "/docs", .description = "Human API reference" },
+            .{ .name = "/llms.txt", .description = "Agent API guide, plain text" },
             .{ .name = "/healthz", .description = "ok" },
             .{ .name = "/:help, /help", .description = "This page (also /{league}/:help)" },
         },
@@ -240,17 +273,26 @@ fn jsonHelp(arena: std.mem.Allocator) ![]u8 {
             .{ .name = "width=N", .description = "Total terminal columns, 52..200" },
             .{ .name = "height=N", .description = "Max games shown" },
             .{ .name = "quiet=0|1", .description = "No header/footer (alias q)" },
-            .{ .name = "oneline=0|1", .description = "One game per line (alias 0)" },
+            .{ .name = "oneline=0|1", .description = "One game per line, text only (alias 0)" },
             .{ .name = "format=text|html", .description = "Explicit response format" },
-            .{ .name = "date=YYYY-MM-DD", .description = "Scoreboard day" },
+            .{ .name = "date=YYYY-MM-DD", .description = "Scoreboard and digest day" },
+            .{ .name = "week=N", .description = "Football week only, ignored elsewhere" },
             .{ .name = "stream=sse", .description = "Scoreboard text-only live feed" },
+            .{ .name = "tz=utc", .description = "Day zone, default et" },
+            .{ .name = "art=off", .description = "Strip team-mark art for tofu terminals; anything else art on" },
             .{ .name = "precedence", .description = "Long flags win over aliases; later alias wins" },
         },
+        .links = "Text rows print game:/team: links; HTML makes them clickable. Boards end with prev/next ?date= links.",
         .install = "install -m755 tools/sprts ~/.local/bin/sprts",
         .examples = &[_][]const u8{
             "curl localhost:8080/mlb",
             "curl 'localhost:8080/mlb?date=2026-09-06'",
             "curl 'localhost:8080/mlb/401816828?0'",
+            "curl -L localhost:8080/mlb/2026-09-09/min-det",
+            "curl -L localhost:8080/mlb/2026-09-09/min-det-2",
+            "curl -L localhost:8080/nfl/2026/week1/ne-sea",
+            "curl localhost:8080/all",
+            "curl localhost:8080/nfl/standings",
             "curl -N 'localhost:8080/mlb?stream=sse'",
         },
     });
@@ -392,12 +434,23 @@ test "help text documents every route, flag, alias, install, and example" {
     _ = try std.unicode.Utf8View.init(output);
     for ([_][]const u8{
         "/",
+        "/all",
         "/{league}",
         "?date=",
+        "?week=N",
         "/{league}/{id}",
+        "all digits",
+        "else team",
         "/{league}/{abbr}",
+        "standings",
+        "/{league}/teams",
+        "no text twin",
+        "picker",
         "/api/v1/",
+        "/api/v1/all",
         "/openapi.json",
+        "/docs",
+        "/llms.txt",
         "/healthz",
         ":help",
         "color",
@@ -405,12 +458,20 @@ test "help text documents every route, flag, alias, install, and example" {
         "height",
         "quiet",
         "oneline",
+        "text only",
         "stream",
         "format",
+        "tz=",
+        "art=off",
+        "game:",
+        "team:",
+        "prev/next",
         "T=color=0",
         "long flags win",
         "install -m755 tools/sprts ~/.local/bin/sprts",
         "curl localhost:8080/mlb",
+        "curl localhost:8080/all",
+        "curl localhost:8080/nfl/standings",
         "mlb",
         "Code: ",
     }) |token| {
@@ -441,20 +502,26 @@ test "help quiet strips framing, oneline compacts, color toggles ANSI" {
     var count: usize = 0;
     while (lines.next()) |_| count += 1;
     try std.testing.expectEqual(@as(usize, 4), count);
-    try std.testing.expect(std.mem.indexOf(u8, compact, "/{league}/{id}") != null);
+    // Compact page carries the same surface: digest, standings, agent
+    // guide, week/tz flags, and the digits rule, not just the basics.
+    for ([_][]const u8{ "/all", "/{league}/{id}", "digits=game", "standings", "/{league}/teams", "/llms.txt", "/docs", "week=N", "tz=utc", "text only", "art=off" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, compact, token) != null);
+    }
 }
 
 test "help HTML is minimal and never carries ANSI" {
     const page = try renderHelp(std.testing.allocator, helpRoute(null, false, false), .html);
     defer std.testing.allocator.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "<pre>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<h1 id=\"content\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Skip to content") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, ":help") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
     _ = try std.unicode.Utf8View.init(page);
 }
 
-test "help JSON parses with routes, flags, install, and examples" {
+test "help JSON parses with routes, flags, links, install, and examples" {
     const doc = try renderHelp(std.testing.allocator, helpRoute(null, false, false), .json);
     defer std.testing.allocator.free(doc);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, doc, .{});
@@ -465,4 +532,94 @@ test "help JSON parses with routes, flags, install, and examples" {
     try std.testing.expect(root.get("flags").?.array.items.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, root.get("install").?.string, "tools/sprts") != null);
     try std.testing.expect(root.get("examples").?.array.items.len > 0);
+    // Drift pins: every route/flag the text page documents lives here too.
+    const route_names = root.get("routes").?.array.items;
+    for ([_][]const u8{ "/all", "/{league}?week=N", "/{league}/{id}", "/{league}/standings", "/{league}/teams", "/api/v1/all, .../standings, .../teams", "/llms.txt", "/docs" }) |want| {
+        var found = false;
+        for (route_names) |entry| {
+            if (std.mem.eql(u8, entry.object.get("name").?.string, want)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+    // Digits rule rides the game description, not just the name.
+    {
+        var found = false;
+        for (route_names) |entry| {
+            if (std.mem.eql(u8, entry.object.get("name").?.string, "/{league}/{id}")) {
+                found = std.mem.indexOf(u8, entry.object.get("description").?.string, "else team") != null;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+    const flag_names = root.get("flags").?.array.items;
+    for ([_][]const u8{ "week=N", "tz=utc", "oneline=0|1", "stream=sse", "art=off" }) |want| {
+        var found = false;
+        for (flag_names) |entry| {
+            if (std.mem.eql(u8, entry.object.get("name").?.string, want)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+    // Oneline is text-only: HTML and JSON ignore ?0.
+    {
+        var found = false;
+        for (flag_names) |entry| {
+            if (std.mem.eql(u8, entry.object.get("name").?.string, "oneline=0|1")) {
+                found = std.mem.indexOf(u8, entry.object.get("description").?.string, "text only") != null;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+    // Game/team links and prev/next date nav ride the links field.
+    try std.testing.expect(std.mem.indexOf(u8, root.get("links").?.string, "game:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, root.get("links").?.string, "prev/next") != null);
+    // Digest and standings examples stay in parity with the text page.
+    var saw_all = false;
+    var saw_standings = false;
+    for (root.get("examples").?.array.items) |entry| {
+        if (std.mem.indexOf(u8, entry.string, "/all") != null) saw_all = true;
+        if (std.mem.indexOf(u8, entry.string, "standings") != null) saw_standings = true;
+    }
+    try std.testing.expect(saw_all);
+    try std.testing.expect(saw_standings);
+}
+
+test "scoreboard one-line fallback renders no team marks" {
+    // Verified, not assumed: `?0` prints abbreviations only, so `?art=off`
+    // is meaningless there — proven by zero braille for mark-shipping
+    // teams (PHI/NYM) plus byte-identical color-off output.
+    const board: domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "9",
+                .name = "PHI at NYM",
+                .starts_at = "2026-09-06T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "1", .name = "Philadelphia Phillies", .abbreviation = "PHI", .score = "5", .winner = true, .home_away = "away" },
+                    .{ .id = "2", .name = "New York Mets", .abbreviation = "NYM", .score = "3", .winner = false, .home_away = "home" },
+                },
+            },
+        },
+    };
+    try std.testing.expect(core.art.teamArt("mlb", "PHI", .xs) != null);
+    const output = try scoreOneLine(std.testing.allocator, board, false, true);
+    defer std.testing.allocator.free(output);
+    var i: usize = 0;
+    while (i + 1 < output.len) : (i += 1) {
+        try std.testing.expect(!(output[i] == 0xE2 and output[i + 1] >= 0xA0 and output[i + 1] <= 0xA3));
+    }
+    try std.testing.expectEqualStrings("post Final PHI 5 @ NYM 3 ✓\n", output);
 }

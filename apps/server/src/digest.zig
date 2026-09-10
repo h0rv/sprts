@@ -7,7 +7,8 @@
 //!
 //! Failure semantics: one league's upstream failure never fails the digest.
 //! A league whose board is missing renders an `unavailable` section (text)
-//! or a zero-game board entry (JSON) and the rest render normally.
+//! or a zero-game board entry plus its slug in `DigestJson.degraded` (JSON)
+//! and the rest render normally.
 //! Native path goes through `NativeCache.getOrFetch` per league (same
 //! fresh/stale windows as single boards); the worker path reuses
 //! `serveBoard`-style per-league fetch+render. `week` is NOT fanned out:
@@ -31,12 +32,24 @@ pub const DigestSection = struct {
 };
 
 /// JSON shape for `/api/v1/all`: reuse `domain.Scoreboard` verbatim per
-/// league (no new field names); unavailable leagues are zero-game boards
-/// with the league/date/source identity intact.
+/// league, plus one additive outage signal. Unavailable leagues are
+/// zero-game boards with the league/date/source identity intact, and their
+/// slugs are listed in `degraded`: zero games plus absent-from-`degraded`
+/// means off-day, zero games plus present means outage (retry later).
+/// Nothing was renamed or removed; `degraded` is always emitted
+/// (possibly `[]`).
 pub const DigestJson = struct {
     schema_version: []const u8 = "1",
     date: []const u8,
     leagues: []const core.domain.Scoreboard,
+    degraded: []const []const u8 = &.{},
+
+    pub const jsonschema = .{
+        .name = "DigestJson",
+        .fields = .{
+            .degraded = .{ .description = "Slugs of leagues whose upstream fetch failed for this digest; their entries are zero-game boards. Empty means every league answered, so zero games is an off-day." },
+        },
+    };
 };
 
 /// Text digest: one `render.text` section per league, capped at
@@ -46,7 +59,7 @@ pub const DigestJson = struct {
 /// (it only concatenates `render.text` output and ASCII pointers) and
 /// strips all color when `color` is false (same flag as `render.text`).
 /// The heading names its zone (`sprts all  2026-09-06 ET`).
-pub fn textWithZone(
+pub fn textWithZoneArt(
     allocator: std.mem.Allocator,
     sections: []const DigestSection,
     day: []const u8,
@@ -55,6 +68,7 @@ pub fn textWithZone(
     height: ?u16,
     quiet: bool,
     zone: tz.Zone,
+    art: bool,
 ) ![]u8 {
     const per_league = height orelse default_games_per_league;
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -80,7 +94,7 @@ pub fn textWithZone(
             .source = board.source,
             .games = board.games[0..capped],
         };
-        const body = try render.textWithZone(allocator, slice, color, width, null, zone);
+        const body = try render.textWithZoneArt(allocator, slice, color, width, null, zone, art);
         defer allocator.free(body);
         try w.writeAll(body);
         if (capped < board.games.len) {
@@ -89,6 +103,20 @@ pub fn textWithZone(
     }
     if (!quiet) try w.writeAll("more: /<league>?date=<day>\n");
     return out.toOwnedSlice();
+}
+
+/// Wrapper with art on: existing callers keep rendering exactly as before.
+pub fn textWithZone(
+    allocator: std.mem.Allocator,
+    sections: []const DigestSection,
+    day: []const u8,
+    color: bool,
+    width: ?u16,
+    height: ?u16,
+    quiet: bool,
+    zone: tz.Zone,
+) ![]u8 {
+    return textWithZoneArt(allocator, sections, day, color, width, height, quiet, zone, true);
 }
 
 /// ET-default wrapper for `textWithZone`.
@@ -106,7 +134,7 @@ pub fn text(
 
 /// JSON digest: one `domain.Scoreboard` per league in `core.leagues.all`
 /// order; missing boards become zero-game boards so the league set is
-/// stable and the shape reuses existing field names only.
+/// stable, and their slugs land in `DigestJson.degraded` (see `json`).
 pub fn jsonBoards(allocator: std.mem.Allocator, sections: []const DigestSection, day: []const u8) ![]core.domain.Scoreboard {
     const boards = try allocator.alloc(core.domain.Scoreboard, sections.len);
     for (sections, 0..) |section, i| {
@@ -133,13 +161,33 @@ pub fn json(allocator: std.mem.Allocator, sections: []const DigestSection, day: 
     return render.validatedJson(DigestJson, allocator, .{
         .date = day,
         .leagues = try jsonBoards(tmp.allocator(), sections, day),
+        .degraded = try degradedSlugs(tmp.allocator(), sections),
     });
+}
+
+/// Slugs of sections with no board: the additive outage signal carried on
+/// `DigestJson.degraded`. Stringify scratch like `jsonBoards` (see `json`);
+/// slugs are static league identities, so no dupe is needed.
+fn degradedSlugs(allocator: std.mem.Allocator, sections: []const DigestSection) ![]const []const u8 {
+    var count: usize = 0;
+    for (sections) |section| {
+        if (section.board == null) count += 1;
+    }
+    const slugs = try allocator.alloc([]const u8, count);
+    var i: usize = 0;
+    for (sections) |section| {
+        if (section.board == null) {
+            slugs[i] = section.league.slug;
+            i += 1;
+        }
+    }
+    return slugs;
 }
 
 /// HTML digest: the text digest (uncolored) in a `<pre>` block with nav.
 /// Same single-source layout principle as `render.scoreHtml`.
-pub fn htmlWithZone(allocator: std.mem.Allocator, sections: []const DigestSection, day: []const u8, width: ?u16, height: ?u16, quiet: bool, zone: tz.Zone) ![]u8 {
-    const body = try textWithZone(allocator, sections, day, false, width, height, true, zone);
+pub fn htmlWithZoneArt(allocator: std.mem.Allocator, sections: []const DigestSection, day: []const u8, width: ?u16, height: ?u16, quiet: bool, zone: tz.Zone, art: bool) ![]u8 {
+    const body = try textWithZoneArt(allocator, sections, day, false, width, height, true, zone, art);
     defer allocator.free(body);
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -149,14 +197,18 @@ pub fn htmlWithZone(allocator: std.mem.Allocator, sections: []const DigestSectio
     const title = try std.fmt.allocPrint(allocator, "sprts all {s} {s}", .{ day, tag });
     defer allocator.free(title);
     try render.pageHead(w, title);
-    try w.writeAll("<pre>");
-    try render.escapeInto(w, body);
+    try render.writeEscapedBodyH1(w, body);
     try w.writeAll("</pre><nav>");
     try w.print("<a href=\"/all?date={s}\">all</a>", .{day});
     try w.print("<a href=\"/api/v1/all?date={s}\">json</a>", .{day});
     try render.closePageWithNav(w);
     _ = quiet;
     return out.toOwnedSlice();
+}
+
+/// Wrapper with art on: existing callers keep rendering exactly as before.
+pub fn htmlWithZone(allocator: std.mem.Allocator, sections: []const DigestSection, day: []const u8, width: ?u16, height: ?u16, quiet: bool, zone: tz.Zone) ![]u8 {
+    return htmlWithZoneArt(allocator, sections, day, width, height, quiet, zone, true);
 }
 
 /// ET-default wrapper for `htmlWithZone`.
@@ -253,10 +305,60 @@ test "digest json reuses Scoreboard shapes with stable league set" {
     };
     const output = try json(std.testing.allocator, &sections, "2026-09-06");
     defer std.testing.allocator.free(output);
-    // No new field names: Scoreboard + DigestJson envelope only.
+    // Per-league shape is Scoreboard verbatim; the envelope adds only the
+    // additive `degraded` outage signal (see DigestJson).
     try std.testing.expect(std.mem.indexOf(u8, output, "\"schema_version\": \"1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "\"league\": \"mlb\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "\"games\": []") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"degraded\": [\n    \"mlb\"\n  ]") != null);
+    _ = try std.unicode.Utf8View.init(output);
+}
+
+test "digest json distinguishes outage from off-day" {
+    // Off-day (present board, zero games) and outage (missing board) look
+    // identical per league; only the envelope `degraded` list tells them
+    // apart. Parse the wire body and assert the distinction survives.
+    const off_day: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .source = "site.api.espn.com",
+        .games = &.{},
+    };
+    const sections = [_]DigestSection{
+        .{ .league = core.leagues.find("mlb").?, .board = off_day },
+        .{ .league = core.leagues.find("nfl").?, .board = null },
+    };
+    const output = try json(std.testing.allocator, &sections, "2026-09-06");
+    defer std.testing.allocator.free(output);
+    const parsed = try std.json.parseFromSlice(DigestJson, std.testing.allocator, output, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("2026-09-06", parsed.value.date);
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.leagues.len);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.leagues[0].games.len);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.leagues[1].games.len);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.degraded.len);
+    try std.testing.expectEqualStrings("nfl", parsed.value.degraded[0]);
+    _ = try std.unicode.Utf8View.init(output);
+}
+
+test "digest json omits degraded when every league answers" {
+    const board: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .source = "site.api.espn.com",
+        .games = &.{},
+    };
+    const sections = [_]DigestSection{
+        .{ .league = core.leagues.find("mlb").?, .board = board },
+    };
+    const output = try json(std.testing.allocator, &sections, "2026-09-06");
+    defer std.testing.allocator.free(output);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"degraded\": []") != null);
     _ = try std.unicode.Utf8View.init(output);
 }
 
@@ -269,6 +371,8 @@ test "digest html links and never carries ANSI" {
     };
     const page = try html(html_arena, &html_sections, "2026-09-06", null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, page, "<pre>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<h1 id=\"content\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Skip to content") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "/api/v1/all?date=2026-09-06") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
     _ = try std.unicode.Utf8View.init(page);
@@ -305,4 +409,60 @@ test "digest color strip round-trips" {
     const stripped = try stripAnsi(arena, colored);
     try std.testing.expectEqualStrings(plain, stripped);
     _ = try std.unicode.Utf8View.init(plain);
+}
+
+fn containsBraille(s: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < s.len) : (i += 1) {
+        if (s[i] == 0xE2 and s[i + 1] >= 0xA0 and s[i + 1] <= 0xA3) return true;
+    }
+    return false;
+}
+
+test "digest art off strips section marks, keeps sections and pointers" {
+    // The digest concatenates scoreboard sections, so its marks strip
+    // through the same flag (PHI vs NYM ships real marks: precondition).
+    try std.testing.expect(core.art.teamArt("mlb", "PHI", .xs) != null);
+    const board: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "9",
+                .name = "PHI at NYM",
+                .starts_at = "2026-09-06T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "1", .name = "Philadelphia Phillies", .abbreviation = "PHI", .score = "5", .winner = true },
+                    .{ .id = "2", .name = "New York Mets", .abbreviation = "NYM", .score = "3", .winner = false },
+                },
+            },
+        },
+    };
+    const sections = [_]DigestSection{
+        .{ .league = core.leagues.find("mlb").?, .board = board },
+        .{ .league = core.leagues.find("nfl").?, .board = null },
+    };
+    const on = try textWithZone(std.testing.allocator, &sections, "2026-09-06", false, null, null, false, .et);
+    defer std.testing.allocator.free(on);
+    try std.testing.expect(containsBraille(on));
+    const off = try textWithZoneArt(std.testing.allocator, &sections, "2026-09-06", false, null, null, false, .et, false);
+    defer std.testing.allocator.free(off);
+    try std.testing.expect(!containsBraille(off));
+    _ = try std.unicode.Utf8View.init(off);
+    // Sections, cap pointers, and outage markers survive the strip.
+    for ([_][]const u8{ "sprts all", "Final", "PHI", "NYM", "/nfl?date=2026-09-06: unavailable", "more: /<league>?date=<day>" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, off, token) != null);
+    }
+    // HTML derives from the same art-off body: no marks, no escapes.
+    const page = try htmlWithZoneArt(std.testing.allocator, &sections, "2026-09-06", null, null, false, .et, false);
+    defer std.testing.allocator.free(page);
+    try std.testing.expect(!containsBraille(page));
+    try std.testing.expect(std.mem.indexOf(u8, page, "rgb(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "PHI") != null);
+    _ = try std.unicode.Utf8View.init(page);
 }

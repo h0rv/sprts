@@ -1,6 +1,8 @@
 const std = @import("std");
 const core = @import("sprts_core");
 const espn = @import("espn_client");
+const edge_cache = @import("edge_cache.zig");
+const native_cache = @import("native_cache.zig");
 
 pub const ClockFn = *const fn (io: std.Io) i64;
 
@@ -26,14 +28,42 @@ pub const EspnAdapter = struct {
 
     /// `week` threads into the ESPN `week=` query param (football honors
     /// it; most sports ignore it). Null is the default date-driven board
-    /// and preserves the historical call shape.
+    /// and preserves the historical call shape. A null `day` omits the
+    /// `dates=` param entirely (ESPN resolves the week alone; sending dates
+    /// alongside a week empties the slate) — the week-alias lookup path.
+    /// Non-null days coerce from `[]const u8`, so existing callers are
+    /// untouched.
     pub fn fetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, day: []const u8) !core.domain.Scoreboard {
         return self.fetchWeek(arena, league, day, null);
     }
 
-    pub fn fetchWeek(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, day: []const u8, week: ?u16) !core.domain.Scoreboard {
+    pub fn fetchWeek(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, day: ?[]const u8, week: ?u16) !core.domain.Scoreboard {
+        const body = try self.fetchWeekBody(arena, league, day, week);
+        // Null day only arrives via fetchWeekBoard below (week-alias
+        // lookup), which labels explicitly; the fallback keeps board.date
+        // well-formed for any future dateless caller.
+        return parseAndNormalize(arena, league, day orelse "0000-00-00", body);
+    }
+
+    /// Lookup for the human week alias (`/{league}/{YYYY}/week{N}/{away}-{home}`,
+    /// football only — enforced by the caller via the league sport): fetch the
+    /// week's board with NO dates param and report the response season year.
+    /// The caller verifies `season_year` against the URL season (ESPN ignores
+    /// unknown season params, so a mismatch must 404, never mislead).
+    /// Normalization day is `{season}-01-01`: unused downstream (only the
+    /// game id is used), a well-formed placeholder keeping board.date valid.
+    pub fn fetchWeekBoard(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, season: []const u8, week: u16) !WeekBoard {
+        const body = try self.fetchWeekBody(arena, league, null, week);
+        const day = try std.fmt.allocPrint(arena, "{s}-01-01", .{season});
+        return .{
+            .board = try parseAndNormalize(arena, league, day, body),
+            .season_year = try parseSeasonYear(arena, body),
+        };
+    }
+
+    fn fetchWeekBody(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, day: ?[]const u8, week: ?u16) ![]const u8 {
         const endpoint = endpointFor(league.slug) orelse return error.UnsupportedLeague;
-        const compact_day = try core.date.compact(arena, day);
+        const compact_day = if (day) |d| try core.date.compact(arena, d) else null;
         const week_int: ?i64 = if (week) |w| @intCast(w) else null;
         const url = try espn.buildScoreboardUrl(arena, self.base_url, endpoint.sport, endpoint.league, compact_day, week_int, null, null);
         var status: std.http.Status = undefined;
@@ -52,7 +82,7 @@ pub const EspnAdapter = struct {
             std.log.warn("ESPN returned HTTP {d}", .{@intFromEnum(status)});
             return error.UpstreamResponse;
         }
-        return parseAndNormalize(arena, league, day, body);
+        return body;
     }
 
     pub fn fetchDetail(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, game_id: []const u8) !core.detail.GameDetail {
@@ -89,6 +119,33 @@ pub const EspnAdapter = struct {
     pub fn releaseAll(results: []LeagueResult) void {
         for (results) |result| if (result.store) |store| store.deinit();
     }
+
+    /// Cache-backed fan-out for home (`/`) and digest (`/all`): one
+    /// `NativeCache.getOrFetchBoard` per league — the SAME `(slug, day)`
+    /// entries the single-board route uses, so home/board/digest share
+    /// fetch-once-per-window with the live (10s) / final (30s) split
+    /// (`getOrFetchBoard` probes both TTL variants; liveness is only known
+    /// post-fetch). A failed league degrades to a null board (`fetchAll`
+    /// parity: one ESPN outage never fails the page); the stale fallback
+    /// still applies inside `getOrFetchBoard`. Boards borrow `arena` (hit
+    /// clones, miss payloads), so callers must NOT `releaseAll` — `store`
+    /// stays null. Sequential: the request arena is not thread-safe, and
+    /// warm hits do no I/O, so threads buy nothing here (`fetchAll` keeps
+    /// them for the uncached worker path).
+    pub fn fetchAllCached(self: EspnAdapter, arena: std.mem.Allocator, cache: *native_cache.NativeCache, day: []const u8, at: i64) ![]LeagueResult {
+        const results = try arena.alloc(LeagueResult, core.leagues.all.len);
+        for (&core.leagues.all, 0..) |*league, i| {
+            results[i] = .{ .league = league };
+            const slug = try edge_cache.canonicalSlug(arena, league.slug);
+            var ctx = BoardCacheCtx{ .adapter = self, .league = league, .day = day };
+            if (cache.getOrFetchBoard(arena, slug, day, at, &ctx, fetchBoardCached)) |cached| {
+                results[i].board = cached.data.board;
+            } else |_| {
+                results[i].board = null;
+            }
+        }
+        return results;
+    }
 };
 
 /// One league's board for the home page. A null board means the fetch
@@ -112,6 +169,16 @@ const FetchArgs = struct {
 fn fetchOne(args: *const FetchArgs) void {
     const store = args.slot.store orelse return;
     args.slot.board = args.adapter.fetch(store.allocator(), args.league, args.day) catch null;
+}
+
+/// Upstream seam for `fetchAllCached`: one normalized board payload per
+/// league, stored by `getOrFetchBoard` under its content-derived TTL
+/// variant (live 10s / final 30s).
+const BoardCacheCtx = struct { adapter: EspnAdapter, league: *const core.leagues.League, day: []const u8 };
+
+fn fetchBoardCached(ctx: *anyopaque, arena: std.mem.Allocator) anyerror!native_cache.Data {
+    const c: *BoardCacheCtx = @ptrCast(@alignCast(ctx));
+    return .{ .board = try c.adapter.fetch(arena, c.league, c.day) };
 }
 
 const Endpoint = struct { sport: []const u8, league: []const u8 };
@@ -167,7 +234,38 @@ const Competition = struct {
     date: []const u8 = "",
     status: ?Status = null,
     competitors: []const Competitor = &.{},
+    broadcasts: []const ScoreboardBroadcast = &.{},
+    geoBroadcasts: []const ScoreboardGeoBroadcast = &.{},
 };
+/// ESPN competition broadcast: `names` carries the TV networks
+/// (e.g. `["ESPN"]`); every other field is ignored.
+const ScoreboardBroadcast = struct {
+    names: []const []const u8 = &.{},
+};
+/// ESPN per-market geo feed: only the media short name is usable as a
+/// network fallback (e.g. a regional feed name); market/type are ignored.
+const ScoreboardGeoBroadcast = struct {
+    media: ?ScoreboardGeoMedia = null,
+};
+const ScoreboardGeoMedia = struct {
+    shortName: ?[]const u8 = null,
+};
+/// Broadcaster for one competition: the first non-empty
+/// `broadcasts[].names` entry in order, else the first non-empty
+/// geo-feed media short name, else null (absent stays absent).
+fn competitionNetwork(competition: Competition) ?[]const u8 {
+    for (competition.broadcasts) |broadcast| {
+        for (broadcast.names) |name| {
+            if (name.len > 0) return name;
+        }
+    }
+    for (competition.geoBroadcasts) |geo| {
+        const media = geo.media orelse continue;
+        const short = media.shortName orelse continue;
+        if (short.len > 0) return short;
+    }
+    return null;
+}
 const Competitor = struct {
     id: []const u8 = "",
     order: i64 = 0,
@@ -258,6 +356,7 @@ pub fn parseAndNormalize(arena: std.mem.Allocator, league: *const core.leagues.L
                 .state = status_type.state,
                 .status = if (status_type.shortDetail.len > 0) status_type.shortDetail else status_type.description,
                 .participants = try participants.toOwnedSlice(arena),
+                .network = competitionNetwork(competition),
             });
         }
     }
@@ -317,6 +416,33 @@ test "competitor records normalize the total summary" {
     try std.testing.expect(board.games[0].participants[1].record == null);
     // Team identities keep their abbreviations.
     try std.testing.expectEqualStrings("AWY", board.games[0].participants[0].abbreviation);
+}
+
+test "competition broadcasts normalize to the game network" {
+    const fixture =
+        \\{"events":[{"id":"401","name":"Away at Home","date":"2026-09-06T17:00Z","status":{"type":{"state":"pre","shortDetail":"7:05 PM ET"}},"competitions":[{"broadcasts":[{"names":["ESPN"]}],"competitors":[{"homeAway":"away","score":"","team":{"id":"a","displayName":"Away","abbreviation":"AWY"}},{"homeAway":"home","score":"","team":{"id":"h","displayName":"Home","abbreviation":"HME"}}]}]}]}
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const board = try parseAndNormalize(arena_state.allocator(), core.leagues.find("mlb").?, "2026-09-06", fixture);
+    try std.testing.expectEqualStrings("ESPN", board.games[0].network.?);
+}
+
+test "game network is null without broadcasts and falls back to geo feeds" {
+    // No broadcasts at all: absent stays absent.
+    const bare =
+        \\{"events":[{"id":"401","name":"Away at Home","date":"2026-09-06T17:00Z","competitions":[{"competitors":[{"homeAway":"away","team":{"id":"a","displayName":"Away","abbreviation":"AWY"}},{"homeAway":"home","team":{"id":"h","displayName":"Home","abbreviation":"HME"}}]}]}]}
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const plain = try parseAndNormalize(arena_state.allocator(), core.leagues.find("mlb").?, "2026-09-06", bare);
+    try std.testing.expect(plain.games[0].network == null);
+    // Empty names skipped; geo media short name fills the gap.
+    const geo =
+        \\{"events":[{"id":"402","name":"Away at Home","date":"2026-09-06T17:00Z","competitions":[{"broadcasts":[{"names":[]}],"geoBroadcasts":[{"media":{"shortName":"MASN"},"market":{"id":"x"},"type":{}}],"competitors":[{"homeAway":"away","team":{"id":"a","displayName":"Away","abbreviation":"AWY"}},{"homeAway":"home","team":{"id":"h","displayName":"Home","abbreviation":"HME"}}]}]}]}
+    ;
+    const fallback = try parseAndNormalize(arena_state.allocator(), core.leagues.find("mlb").?, "2026-09-06", geo);
+    try std.testing.expectEqualStrings("MASN", fallback.games[0].network.?);
 }
 
 const FakeTransportState = struct {
@@ -464,6 +590,176 @@ test "fetchAll degrades to null boards instead of failing" {
     for (results) |result| try std.testing.expect(result.board == null);
 }
 
+/// Counting fake for `fetchAllCached` (never live ESPN): records every
+/// upstream URL it sees. The fan-out is sequential, so no locking. Serves
+/// a live slate for the MLB endpoint and empty slates elsewhere, so a
+/// refetched board keeps the liveness it was seeded with.
+const CountingTransport = struct {
+    calls: usize = 0,
+    last_url: ?[]const u8 = null,
+    live_body: []const u8,
+    empty_body: []const u8 = "{\"events\":[]}",
+
+    fn dispatch(ptr: *anyopaque, arena: std.mem.Allocator, url: []const u8, extra_headers: []const std.http.Header) anyerror!espn.FetchResult {
+        _ = extra_headers;
+        const self: *CountingTransport = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        self.last_url = try arena.dupe(u8, url);
+        const body = if (std.mem.indexOf(u8, url, "baseball/mlb") != null) self.live_body else self.empty_body;
+        return .{ .status = .ok, .body = try arena.dupe(u8, body) };
+    }
+
+    fn asTransport(self: *CountingTransport) espn.HttpTransport {
+        return .{ .ptr = self, .fetchFn = dispatch };
+    }
+};
+
+const home_cache_day = "2026-09-06";
+
+/// Final seed board for one league; `with_game` adds a single post game so
+/// the test can prove the content came from the cache (the transport
+/// serves only empties for non-MLB endpoints).
+fn seedFinalBoard(league_slug: []const u8, league_name: []const u8, with_game: bool) core.domain.Scoreboard {
+    if (with_game) return .{
+        .league = league_slug,
+        .league_name = league_name,
+        .date = home_cache_day,
+        .source = "seed",
+        .games = &.{.{
+            .id = "seed-1",
+            .name = "Seeded Away at Seeded Home",
+            .starts_at = "2026-09-06T17:00Z",
+            .state = "post",
+            .status = "Final",
+            .participants = &.{},
+        }},
+    };
+    return .{
+        .league = league_slug,
+        .league_name = league_name,
+        .date = home_cache_day,
+        .source = "seed",
+        .games = &.{},
+    };
+}
+
+/// Live seed board: one in-progress game, so the entry lands under the
+/// 10s live TTL variant.
+fn seedLiveBoard(league_slug: []const u8, league_name: []const u8) core.domain.Scoreboard {
+    return .{
+        .league = league_slug,
+        .league_name = league_name,
+        .date = home_cache_day,
+        .source = "seed",
+        .games = &.{.{
+            .id = "live-1",
+            .name = "Seeded Away at Seeded Home",
+            .starts_at = "2026-09-06T17:00Z",
+            .state = "in",
+            .status = "Top 7th",
+            .participants = &.{},
+        }},
+    };
+}
+
+fn homeCacheTestAdapter(fake: *CountingTransport, threaded: *std.Io.Threaded) EspnAdapter {
+    return .{
+        .allocator = std.testing.allocator,
+        .io = threaded.io(),
+        .base_url = "https://example.test/base",
+        .transport = fake.asTransport(),
+        .clock = fakeClock,
+    };
+}
+
+fn findResult(results: []LeagueResult, slug: []const u8) LeagueResult {
+    for (results) |result| if (std.mem.eql(u8, result.league.slug, slug)) return result;
+    unreachable;
+}
+
+test "fetchAllCached serves seeded entries with zero upstream fetches" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var cache = native_cache.NativeCache.init(std.testing.allocator, threaded.io(), fakeClock);
+    defer cache.deinit();
+    const t0: i64 = 1_000_000;
+    for (&core.leagues.all) |*league|
+        try cache.put(
+            .{ .board = .{ .slug = league.slug, .day = home_cache_day, .live = false } },
+            .{ .board = seedFinalBoard(league.slug, league.name, std.mem.eql(u8, league.slug, "mlb")) },
+            t0,
+        );
+    var fake = CountingTransport{ .live_body = "{\"events\":[]}" };
+    const adapter = homeCacheTestAdapter(&fake, &threaded);
+    // Near the end of the 30s final window: still zero upstream fetches.
+    const results = try adapter.fetchAllCached(arena, &cache, home_cache_day, t0 + edge_cache.fresh_ttl_s - 1);
+    try std.testing.expectEqual(core.leagues.all.len, results.len);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(fake.last_url == null);
+    for (results, 0..) |result, i| {
+        try std.testing.expectEqualStrings(core.leagues.all[i].slug, result.league.slug);
+        try std.testing.expect(result.board != null);
+        // Boards borrow the request arena: no per-league stores to release.
+        try std.testing.expect(result.store == null);
+    }
+    const mlb = findResult(results, "mlb");
+    try std.testing.expectEqual(@as(usize, 1), mlb.board.?.games.len);
+    try std.testing.expectEqualStrings("seed-1", mlb.board.?.games[0].id);
+}
+
+test "fetchAllCached refetches live boards on the 10s window while finals hold 30s" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var cache = native_cache.NativeCache.init(std.testing.allocator, threaded.io(), fakeClock);
+    defer cache.deinit();
+    const t0: i64 = 1_000_000;
+    for (&core.leagues.all) |*league| {
+        const live = std.mem.eql(u8, league.slug, "mlb");
+        const board = if (live) seedLiveBoard(league.slug, league.name) else seedFinalBoard(league.slug, league.name, false);
+        try cache.put(
+            .{ .board = .{ .slug = league.slug, .day = home_cache_day, .live = live } },
+            .{ .board = board },
+            t0,
+        );
+    }
+    const live_body =
+        \\{\"events\":[{\"id\":\"9\",\"name\":\"Away at Home\",\"date\":\"2026-09-06T17:00Z\",\"status\":{\"type\":{\"state\":\"in\",\"shortDetail\":\"Top 7th\"}},\"competitions\":[{\"id\":\"9\",\"date\":\"2026-09-06T17:00Z\",\"status\":{\"type\":{\"state\":\"in\",\"shortDetail\":\"Top 7th\"}},\"competitors\":[]}]}]}
+    ;
+    var fake = CountingTransport{ .live_body = live_body };
+    const adapter = homeCacheTestAdapter(&fake, &threaded);
+    const mlb_url = "https://example.test/base/sports/baseball/mlb/scoreboard?dates=20260906";
+
+    // Inside the 10s live window: everything cached, zero fetches, and the
+    // seeded live game is what home would render.
+    const warm = try adapter.fetchAllCached(arena, &cache, home_cache_day, t0 + edge_cache.live_fresh_ttl_s - 1);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqualStrings("in", findResult(warm, "mlb").board.?.games[0].state);
+
+    // Past the live window but inside the final window: exactly one fetch,
+    // and it is the live league's URL; every final board still hits.
+    const results = try adapter.fetchAllCached(arena, &cache, home_cache_day, t0 + edge_cache.live_fresh_ttl_s);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqualStrings(mlb_url, fake.last_url.?);
+    // The refetch stays live (in-progress slate), so it rolls the 10s
+    // window instead of promoting to the 30s one.
+    const mlb = findResult(results, "mlb");
+    try std.testing.expectEqual(@as(usize, 1), mlb.board.?.games.len);
+    try std.testing.expectEqualStrings("in", mlb.board.?.games[0].state);
+
+    // At t0+29 the live board (re-stored at t0+10 on its 10s window)
+    // refetches while every final board (t0 on the 30s window) still
+    // hits: one fetch again, same URL.
+    fake.calls = 0;
+    fake.last_url = null;
+    _ = try adapter.fetchAllCached(arena, &cache, home_cache_day, t0 + edge_cache.fresh_ttl_s - 1);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqualStrings(mlb_url, fake.last_url.?);
+}
+
 // --- Game detail (wt-detail). Appended; existing scoreboard code above is untouched. ---
 //
 // fetchDetail mirrors the scoreboard path: fetch the per-event summary,
@@ -476,9 +772,16 @@ test "fetchAll degrades to null boards instead of failing" {
 const SummaryResponse = struct {
     header: ?SummaryHeader = null,
     plays: ?[]const SummaryPlay = null,
+    // Football (NCAAF/NFL) ships scoring plays here instead of `plays`:
+    // every entry is a scoring play, `period` carries `number` only.
+    scoringPlays: ?[]const SummaryScoringPlay = null,
     boxscore: ?SummaryBoxscore = null,
     gameInfo: ?SummaryGameInfo = null,
     seasonseries: ?[]const SummarySeries = null,
+    // Football-style top-level leaders (per-team categories with display
+    // values, e.g. "21/25, 320 YDS, 3 TD"). Preferred over the boxscore
+    // fallback when present; the wire shape (`leaders: []string`) is same.
+    leaders: ?[]const SummaryTopTeam = null,
 };
 
 const SummaryHeader = struct {
@@ -576,6 +879,8 @@ const SummaryPlay = struct {
 
 const SummaryPeriod = struct {
     displayValue: []const u8 = "",
+    // Football `scoringPlays` periods carry only this (1-4 = quarters).
+    number: ?i64 = null,
 };
 
 const SummaryCount = struct {
@@ -590,6 +895,30 @@ const SummaryPlayParticipant = struct {
 
 const SummaryIdRef = struct {
     id: std.json.Value = .null,
+};
+
+const SummaryScoringPlay = struct {
+    text: []const u8 = "",
+    awayScore: std.json.Value = .null,
+    homeScore: std.json.Value = .null,
+    period: ?SummaryPeriod = null,
+};
+
+const SummaryTopTeam = struct {
+    team: ?SummaryTeam = null,
+    leaders: []const SummaryTopCategory = &.{},
+};
+
+const SummaryTopCategory = struct {
+    name: []const u8 = "",
+    displayName: []const u8 = "",
+    leaders: []const SummaryTopEntry = &.{},
+};
+
+const SummaryTopEntry = struct {
+    displayValue: std.json.Value = .null,
+    value: std.json.Value = .null,
+    athlete: ?SummaryAthlete = null,
 };
 
 fn refId(ref: ?SummaryIdRef) ?[]const u8 {
@@ -613,7 +942,12 @@ const SummaryBoxTeam = struct {
 const SummaryTeamStats = struct {
     name: []const u8 = "",
     displayName: []const u8 = "",
+    // Grouped shape (baseball-style): per-stat rows live in `stats`.
     stats: []const SummaryTeamStat = &.{},
+    // Flat shape (football-style): this entry IS one stat; the label is
+    // `label`, falling back to `displayName`/`name`.
+    label: []const u8 = "",
+    displayValue: std.json.Value = .null,
 };
 
 const SummaryTeamStat = struct {
@@ -629,6 +963,10 @@ const SummaryPlayerGroup = struct {
 
 const SummaryPlayerStats = struct {
     names: []const []const u8 = &.{},
+    // Football groups omit `names` and key columns by stat id instead
+    // (e.g. "completions/passingAttempts"); the totals label falls back
+    // to a humanized first key.
+    keys: []const []const u8 = &.{},
     totals: []const std.json.Value = &.{},
     athletes: []const SummaryPlayerAthlete = &.{},
 };
@@ -636,6 +974,13 @@ const SummaryPlayerStats = struct {
 const SummaryPlayerAthlete = struct {
     athlete: ?SummaryAthleteId = null,
     stats: []const std.json.Value = &.{},
+    batOrder: ?i64 = null,
+    starter: ?bool = null,
+    position: ?SummaryPosition = null,
+};
+
+const SummaryPosition = struct {
+    abbreviation: []const u8 = "",
 };
 
 const SummaryAthleteId = struct {
@@ -816,40 +1161,96 @@ fn deriveSituation(
     };
 }
 
-/// "ATL leads series 2-1" -> "ATL leads 2-1", plus " (game N of M)" when the
-/// current game is one of the series events. Prefers top-level seasonseries,
-/// falls back to the header competition series.
+/// Series line. Regular-season (`seasonseries`) wording stays modest —
+/// "X leads season series W-L" / "X won season series W-L" / "Season
+/// series tied W-L" — because "wins series" overstates a 4-game set.
+/// Playoff (`header.competitions[].series`) wording keeps the historical
+/// shape ("X leads W-L", anything else verbatim). Either source is
+/// suppressed when it is not a series at all (one or zero total games:
+/// "game 1 of 1"), yielding null. Prefers top-level seasonseries, falls
+/// back to the header competition series.
 fn summarySeries(arena: std.mem.Allocator, response: SummaryResponse, game_id: []const u8) !?[]const u8 {
     const seasonseries: []const SummarySeries = response.seasonseries orelse &.{};
     const comp_series: []const SummarySeries = if (response.header) |header|
         (if (header.competitions.len > 0) (header.competitions[0].series orelse &.{}) else &.{})
     else
         &.{};
-    const source: ?SummarySeries = if (seasonseries.len > 0 and seasonseries[0].summary.len > 0)
+    const from_season: bool = seasonseries.len > 0 and seasonseries[0].summary.len > 0;
+    const source: ?SummarySeries = if (from_season)
         seasonseries[0]
     else if (comp_series.len > 0 and comp_series[0].summary.len > 0)
         comp_series[0]
     else
         null;
     const series = source orelse return null;
-    const needle = " leads series ";
-    const cleaned: []const u8 = if (std.mem.indexOf(u8, series.summary, needle)) |at|
+    const total: i64 = if (series.totalCompetitions > 0) series.totalCompetitions else @intCast(series.events.len);
+    // One game is not a series (and zero games is no information at all).
+    if (total <= 1) return null;
+    // ESPN-verbatim playoff summaries can echo the view's own prefix
+    // ("Series tied 1-1" renders as "Series: Series tied 1-1"). Strip
+    // one leading "series "/"series: " (case-insensitive) so the render
+    // stays single; mid-string wording ("X leads series ...") is untouched.
+    const summary = stripSeriesPrefix(series.summary);
+    const cleaned: []const u8 = if (from_season)
+        try seasonSeriesText(arena, summary)
+    else if (std.mem.indexOf(u8, summary, " leads series ")) |at|
         try std.fmt.allocPrint(arena, "{s} leads {s}", .{
-            series.summary[0..at],
-            series.summary[at + needle.len ..],
+            summary[0..at],
+            summary[at + " leads series ".len ..],
         })
     else
-        series.summary;
+        summary;
     var position: ?usize = null;
     for (series.events, 0..) |event, index| if (std.mem.eql(u8, event.id, game_id)) {
         position = index + 1;
         break;
     };
-    const total: i64 = if (series.totalCompetitions > 0) series.totalCompetitions else @intCast(series.events.len);
     if (position) |n| {
-        if (total > 0) return try std.fmt.allocPrint(arena, "{s} (game {d} of {d})", .{ cleaned, n, total });
+        return try std.fmt.allocPrint(arena, "{s} (game {d} of {d})", .{ cleaned, n, total });
     }
     return cleaned;
+}
+
+/// One leading "series "/"series: " (any case) is the view's own prefix
+/// echoed back by ESPN verbatim ("Series tied 1-1"); anything else —
+/// including a bare "Series" with no trailing separator — passes through.
+fn stripSeriesPrefix(text: []const u8) []const u8 {
+    if (text.len > 7 and std.ascii.eqlIgnoreCase(text[0..7], "series:")) {
+        const rest = std.mem.trimStart(u8, text[7..], " ");
+        if (rest.len > 0) return rest;
+        return text;
+    }
+    if (text.len > 7 and std.ascii.eqlIgnoreCase(text[0..6], "series") and text[6] == ' ') {
+        const rest = text[7..];
+        if (rest.len > 0) return rest;
+    }
+    return text;
+}
+
+/// Regular-season series phrasing: "ATL leads series 2-1" becomes
+/// "ATL leads season series 2-1", "BOS wins series 3-1" becomes
+/// "BOS won season series 3-1" (a completed set, not a playoff win).
+/// Anything else passes through verbatim.
+fn seasonSeriesText(arena: std.mem.Allocator, summary: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, summary, " leads series ")) |at| {
+        return std.fmt.allocPrint(arena, "{s} leads season series {s}", .{
+            summary[0..at],
+            summary[at + " leads series ".len ..],
+        });
+    }
+    if (std.mem.indexOf(u8, summary, " wins series ")) |at| {
+        return std.fmt.allocPrint(arena, "{s} won season series {s}", .{
+            summary[0..at],
+            summary[at + " wins series ".len ..],
+        });
+    }
+    if (std.mem.indexOf(u8, summary, " won series ")) |at| {
+        return std.fmt.allocPrint(arena, "{s} won season series {s}", .{
+            summary[0..at],
+            summary[at + " won series ".len ..],
+        });
+    }
+    return summary;
 }
 
 fn scheduleOpponentIds(event: SeriesScheduleEvent, team_id: []const u8) ?[]const u8 {
@@ -943,13 +1344,16 @@ fn seriesFromSchedules(
         }
         const total: i64 = @intCast(end - start + 1);
         const n: i64 = @intCast(at - start + 1);
+        // A lone game is a matchup, not a series; the summary path makes
+        // the same call, so both builders agree.
+        if (total <= 1) return null;
         if (self_wins == other_wins) {
-            return try std.fmt.allocPrint(arena, "Tied {d}-{d} (game {d} of {d})", .{ self_wins, other_wins, n, total });
+            return try std.fmt.allocPrint(arena, "Season series tied {d}-{d} (game {d} of {d})", .{ self_wins, other_wins, n, total });
         }
         const leader = if (self_wins > other_wins) team_abbrs[side] else team_abbrs[1 - side];
         const wins = @max(self_wins, other_wins);
         const losses = @min(self_wins, other_wins);
-        return try std.fmt.allocPrint(arena, "{s} leads {d}-{d} (game {d} of {d})", .{ leader, wins, losses, n, total });
+        return try std.fmt.allocPrint(arena, "{s} leads season series {d}-{d} (game {d} of {d})", .{ leader, wins, losses, n, total });
     }
     return null;
 }
@@ -959,8 +1363,23 @@ fn seriesFromSchedules(
 // ESPN already ships `boxscore.teams[].statistics[]` in the summary payload
 // this path fetches; it was simply never threaded through. Formats up to 4
 // stats per side (first 2 teams) as "{ABBR} {label} {value}" so both sides
-// stay visible under the renderer's 8-line cap. A null boxscore or empty
-// statistics yield an empty list (section skipped, never an error).
+// stay visible under the renderer's 8-line cap. Both ESPN shapes are
+// mapped: grouped (`statistics[].stats[]`, baseball-style) and flat
+// (`statistics[]` carrying `label`/`displayValue` directly,
+// football-style). Generic participation counters ("Games Played",
+// "Team Games Played" — the only exact generic counters observed across
+// live baseball/football payloads) are filtered so JSON and text stay in
+// parity; the list is pinned by test. A null boxscore or empty statistics
+// yield an empty list (section skipped, never an error).
+const junk_team_stats = [_][]const u8{ "Games Played", "Team Games Played" };
+
+fn isJunkTeamStat(name: []const u8, display_name: []const u8, label: []const u8) bool {
+    for (junk_team_stats) |junk| {
+        if (std.mem.eql(u8, name, junk) or std.mem.eql(u8, display_name, junk) or std.mem.eql(u8, label, junk)) return true;
+    }
+    return false;
+}
+
 fn boxTeamStats(arena: std.mem.Allocator, boxscore: ?SummaryBoxscore) ![]const []const u8 {
     const box = boxscore orelse return &.{};
     var out: std.ArrayList([]const u8) = .empty;
@@ -968,18 +1387,250 @@ fn boxTeamStats(arena: std.mem.Allocator, boxscore: ?SummaryBoxscore) ![]const [
         const abbr: []const u8 = if (side.team) |team| team.abbreviation else "?";
         var taken: usize = 0;
         outer: for (side.statistics) |group| {
-            for (group.stats) |stat| {
-                if (taken >= 4) break :outer;
-                const value = (try jsonText(arena, stat.displayValue)) orelse continue;
-                if (value.len == 0) continue;
-                const label: []const u8 = if (stat.displayName.len > 0) stat.displayName else stat.name;
-                if (label.len == 0) continue;
-                try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ abbr, label, value }));
-                taken += 1;
+            if (group.stats.len > 0) {
+                for (group.stats) |stat| {
+                    if (taken >= 4) break :outer;
+                    const value = (try jsonText(arena, stat.displayValue)) orelse continue;
+                    if (value.len == 0) continue;
+                    const label: []const u8 = if (stat.displayName.len > 0) stat.displayName else stat.name;
+                    if (label.len == 0) continue;
+                    if (isJunkTeamStat(stat.name, stat.displayName, "")) continue;
+                    try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ abbr, label, value }));
+                    taken += 1;
+                }
+                continue;
             }
+            // Flat shape: one stat per entry.
+            if (taken >= 4) break :outer;
+            const value = (try jsonText(arena, group.displayValue)) orelse continue;
+            if (value.len == 0) continue;
+            const label: []const u8 = if (group.label.len > 0) group.label else if (group.displayName.len > 0) group.displayName else group.name;
+            if (label.len == 0) continue;
+            if (isJunkTeamStat(group.name, group.displayName, group.label)) continue;
+            try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ abbr, label, value }));
+            taken += 1;
         }
     }
     return out.toOwnedSlice(arena);
+}
+
+/// Period label for a football `scoringPlays` entry: the display value
+/// when ESPN ships one, otherwise "Q{n}" from the bare quarter number
+/// (football periods never carry display text — verified live NCAAF
+/// 2026-09-05: `period: {"number": 1}`). Empty when neither exists.
+fn scoringPlayPeriod(arena: std.mem.Allocator, period: ?SummaryPeriod) ![]const u8 {
+    const p = period orelse return "";
+    if (p.displayValue.len > 0) return p.displayValue;
+    if (p.number) |n| return try std.fmt.allocPrint(arena, "Q{d}", .{n});
+    return "";
+}
+
+/// Top-level leaders (football-style): up to 2 teams, 2 categories each,
+/// 2 entries each, as "{name} {displayValue}" when the display value is
+/// self-describing ("21/25, 320 YDS, 3 TD"). Soccer categories ship bare
+/// numbers instead ("5" under "Shots"), so bare values render with
+/// their category label ("Dani Olmo Shots 5") rather than a bare
+/// number. Entries without a name or a value are skipped.
+fn topLeaders(arena: std.mem.Allocator, groups: ?[]const SummaryTopTeam, out: *std.ArrayList([]const u8)) !void {
+    const list = groups orelse return;
+    for (list[0..@min(list.len, 2)]) |group| {
+        for (group.leaders[0..@min(group.leaders.len, 2)]) |category| {
+            for (category.leaders[0..@min(category.leaders.len, 2)]) |entry| {
+                const name = athleteName(entry.athlete) orelse continue;
+                const display = (try jsonText(arena, entry.displayValue)) orelse (try jsonText(arena, entry.value)) orelse "";
+                if (display.len == 0) continue;
+                if (isBareNumber(display)) {
+                    const label: []const u8 = if (category.displayName.len > 0)
+                        category.displayName
+                    else if (category.name.len > 0)
+                        try humanizeStatKey(arena, category.name)
+                    else
+                        "total";
+                    try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ name, label, display }));
+                } else {
+                    try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ name, display }));
+                }
+            }
+        }
+    }
+}
+
+/// Boxscore leaders fallback (team totals plus top performers per side).
+/// The column label is the first non-empty `names` entry (soccer groups
+/// may carry empty names); football groups omit `names` and key columns
+/// by stat id instead, so the label falls back to a humanized first
+/// non-empty key ("completions/passingAttempts" -> "Completions/passing
+/// attempts") instead of the bare "total". Athlete rows with bare
+/// numbers ("5") carry the same label ("Dani Olmo Shots 5");
+/// self-describing composites ("2-4", "18/33") keep the historical
+/// bare shape.
+fn boxscoreLeaders(arena: std.mem.Allocator, boxscore: SummaryBoxscore, out: *std.ArrayList([]const u8)) !void {
+    const groups = boxscore.players[0..@min(boxscore.players.len, 2)];
+    for (groups) |group| {
+        const abbr: []const u8 = if (group.team) |team| team.abbreviation else "?";
+        for (group.statistics[0..@min(group.statistics.len, 1)]) |stats| {
+            const label = try statLabel(arena, stats.names, stats.keys);
+            if (stats.totals.len > 0) {
+                const total = (try jsonText(arena, stats.totals[0])) orelse "?";
+                try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ abbr, label, total }));
+            }
+            for (stats.athletes[0..@min(stats.athletes.len, 4)]) |entry| {
+                const reference = entry.athlete orelse continue;
+                const name: []const u8 = if (reference.displayName.len > 0)
+                    reference.displayName
+                else if (reference.fullName.len > 0)
+                    reference.fullName
+                else
+                    continue;
+                if (entry.stats.len > 0) {
+                    const head = (try jsonText(arena, entry.stats[0])) orelse "";
+                    if (head.len > 0) {
+                        if (isBareNumber(head)) {
+                            try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ name, label, head }));
+                        } else {
+                            try out.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ name, head }));
+                        }
+                        continue;
+                    }
+                }
+                try out.append(arena, name);
+            }
+        }
+    }
+}
+
+/// First usable column label for a boxscore stat group: the first
+/// non-empty `names` entry, else a humanized first non-empty key, else
+/// "total". Soccer groups may carry empty names, so a blank entry must
+/// not win over a usable key.
+fn statLabel(arena: std.mem.Allocator, names: []const []const u8, keys: []const []const u8) ![]const u8 {
+    for (names) |name| if (name.len > 0) return name;
+    for (keys) |key| if (key.len > 0) return try humanizeStatKey(arena, key);
+    return "total";
+}
+
+/// A leader value with no self-describing structure ("5", "108") needs
+/// its stat label attached; composites ("2-4", "18/33",
+/// "21/25, 320 YDS, 3 TD") already read on their own and keep the
+/// historical shape.
+fn isBareNumber(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if ((c < '0' or c > '9') and c != '.' and c != ',') return false;
+    }
+    return true;
+}
+
+/// Starting lineups from the boxscore batting group (keys carrying
+/// `atBats`): starters with a batting order, in payload order, one side
+/// per player group. Groups without a batting group (football shapes)
+/// contribute nothing, so other sports keep empty lineups.
+fn boxscoreLineups(arena: std.mem.Allocator, boxscore: SummaryBoxscore, out: *std.ArrayList(core.detail.LineupSide)) !void {
+    const groups = boxscore.players[0..@min(boxscore.players.len, 2)];
+    for (groups) |group| {
+        const abbr: []const u8 = if (group.team) |team| team.abbreviation else "?";
+        const batting = for (group.statistics) |stats| {
+            if (statKeyIndex(stats.keys, "atBats") != null) break stats;
+        } else continue;
+        const hab = statKeyIndex(batting.keys, "hits-atBats") orelse 0;
+        const runs = statKeyIndex(batting.keys, "runs");
+        const rbis = statKeyIndex(batting.keys, "RBIs");
+        const walks = statKeyIndex(batting.keys, "walks");
+        const strikeouts = statKeyIndex(batting.keys, "strikeouts");
+        const average = statKeyIndex(batting.keys, "avg");
+        var entries: std.ArrayList(core.detail.LineupEntry) = .empty;
+        for (batting.athletes) |entry| {
+            if ((entry.starter orelse true) == false) continue;
+            const order = entry.batOrder orelse continue;
+            const reference = entry.athlete orelse continue;
+            const name: []const u8 = if (reference.displayName.len > 0)
+                reference.displayName
+            else if (reference.fullName.len > 0)
+                reference.fullName
+            else
+                continue;
+            const pos: []const u8 = if (entry.position) |p| p.abbreviation else "";
+            try entries.append(arena, .{
+                .order = order,
+                .position = pos,
+                .name = name,
+                .hitting = (if (hab < entry.stats.len) try jsonText(arena, entry.stats[hab]) else null) orelse "",
+                .runs = statText(arena, entry.stats, runs) catch "",
+                .rbis = statText(arena, entry.stats, rbis) catch "",
+                .walks = statText(arena, entry.stats, walks) catch "",
+                .strikeouts = statText(arena, entry.stats, strikeouts) catch "",
+                .average = statText(arena, entry.stats, average) catch "",
+            });
+        }
+        if (entries.items.len == 0) continue;
+        try out.append(arena, .{
+            .team = abbr,
+            .total = (if (hab < batting.totals.len) try jsonText(arena, batting.totals[hab]) else null) orelse "",
+            .entries = try entries.toOwnedSlice(arena),
+        });
+    }
+}
+
+fn statKeyIndex(keys: []const []const u8, wanted: []const u8) ?usize {
+    for (keys, 0..) |key, i| if (std.mem.eql(u8, key, wanted)) return i;
+    return null;
+}
+
+fn statText(arena: std.mem.Allocator, stats: []const std.json.Value, index: ?usize) ![]const u8 {
+    const i = index orelse return "";
+    if (i >= stats.len) return "";
+    return (try jsonText(arena, stats[i])) orelse "";
+}
+
+/// "completions/passingAttempts" -> "Completions/passing attempts": a
+/// space before each camel hump (an uppercase following a lowercase or
+/// digit, lowercased), first letter capitalized. Acronym runs ("H-AB")
+/// pass through untouched. Purely presentational for key-only stat groups.
+fn humanizeStatKey(arena: std.mem.Allocator, key: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    for (key, 0..) |c, i| {
+        const prev: u8 = if (i > 0) key[i - 1] else 0;
+        const prev_lower = (prev >= 'a' and prev <= 'z') or (prev >= '0' and prev <= '9');
+        if (i > 0 and c >= 'A' and c <= 'Z' and prev_lower) {
+            try out.writer.writeByte(' ');
+            try out.writer.writeByte(c + ('a' - 'A'));
+        } else if (i == 0 and c >= 'a' and c <= 'z') {
+            try out.writer.writeByte(c - ('a' - 'A'));
+        } else {
+            try out.writer.writeByte(c);
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+/// Board lookup for one game id: the UTC-date board first (existing
+/// behavior — ESPN answers dateless summary lookups against it), then the
+/// Eastern-day board derived from the summary timestamp. Evening games in
+/// the Americas date next-day UTC while boards and links run Eastern, so
+/// the fallback is what keeps them viewable. Returns the game plus the
+/// day of the board that held it (callers date the detail off the match,
+/// never the raw UTC stamp). Null when both boards miss.
+fn findBoardGame(
+    self: EspnAdapter,
+    arena: std.mem.Allocator,
+    league: *const core.leagues.League,
+    game_id: []const u8,
+    utc_day: []const u8,
+    timestamp: []const u8,
+) !?struct { game: core.domain.Game, day: []const u8 } {
+    const board = try self.fetch(arena, league, utc_day);
+    for (board.games) |game| {
+        if (std.mem.eql(u8, game.id, game_id)) return .{ .game = game, .day = utc_day };
+    }
+    const epoch = core.date.parseTimestampUTC(timestamp) orelse return null;
+    const et_day = try core.date.todayInTz(arena, epoch, core.date.etOffsetMinutes(epoch));
+    if (std.mem.eql(u8, et_day, utc_day)) return null;
+    const et_board = try self.fetch(arena, league, et_day);
+    for (et_board.games) |game| {
+        if (std.mem.eql(u8, game.id, game_id)) return .{ .game = game, .day = et_day };
+    }
+    return null;
 }
 
 pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, game_id: []const u8) !core.detail.GameDetail {
@@ -998,14 +1649,14 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
     if (!core.date.validate(day)) return error.UpstreamResponse;
     // Reuse the scoreboard path: the board is the source of the game row
     // (identity, state, status), so a game missing from its date's board is
-    // an unknown id even when the summary endpoint answered.
-    const board = try self.fetch(arena, league, day);
-    var board_game: ?core.domain.Game = null;
-    for (board.games) |game| if (std.mem.eql(u8, game.id, game_id)) {
-        board_game = game;
-        break;
-    };
-    const game = board_game orelse return error.GameNotFound;
+    // an unknown id even when the summary endpoint answered. Evening games
+    // in the Americas land on the next UTC day while ESPN boards — and the
+    // links rendered from them — run on Eastern days, so fall back to the
+    // ET-day board before calling the id unknown (an 8:20 PM ET kickoff is
+    // dated next-day UTC). Truly unknown ids miss both boards and still 404.
+    const hit = try findBoardGame(self, arena, league, game_id, day, competition.date) orelse
+        return error.GameNotFound;
+    const game = hit.game;
 
     var participants: std.ArrayList(core.detail.DetailParticipant) = .empty;
     for (game.participants) |participant| {
@@ -1022,7 +1673,10 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
             }
             hits = try jsonText(arena, competitor.hits);
             errors = try jsonText(arena, competitor.errors);
-            record = summaryRecord(competitor.record);
+            // Pre-game summaries often omit records; the board row already
+            // carries the same ESPN record summary, so fall back to it
+            // rather than rendering a record-less preview.
+            record = summaryRecord(competitor.record) orelse participant.record;
             if (competitor.probables.len > 0) probable = athleteName(competitor.probables[0].athlete);
         }
         try participants.append(arena, .{
@@ -1068,37 +1722,31 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
             .home_score = home_score,
         });
     }
+    // Football payloads carry scoring plays here instead (every entry
+    // scores; `period` is a bare quarter number). Appended after any
+    // `plays`-derived rows; each source is chronological on its own.
+    const scoring_list = response.scoringPlays orelse &[0]SummaryScoringPlay{};
+    for (scoring_list) |play| {
+        if (play.text.len == 0) continue;
+        const away_score = (try jsonText(arena, play.awayScore)) orelse "";
+        const home_score = (try jsonText(arena, play.homeScore)) orelse "";
+        try scoring_plays.append(arena, .{
+            .period = try scoringPlayPeriod(arena, play.period),
+            .text = play.text,
+            .away_score = away_score,
+            .home_score = home_score,
+        });
+    }
 
-    // Leaders: team totals plus the top performers per side, as plain strings.
+    // Leaders: the top-level `leaders` blocks when ESPN ships them
+    // (football-style: "Julian Sayin 21/25, 320 YDS, 3 TD"); otherwise the
+    // boxscore fallback below (team totals plus top performers per side).
+    // Either way the wire shape is unchanged: plain strings.
     var leaders: std.ArrayList([]const u8) = .empty;
-    if (response.boxscore) |boxscore| {
-        const groups = boxscore.players[0..@min(boxscore.players.len, 2)];
-        for (groups) |group| {
-            const abbr: []const u8 = if (group.team) |team| team.abbreviation else "?";
-            for (group.statistics[0..@min(group.statistics.len, 1)]) |stats| {
-                if (stats.totals.len > 0) {
-                    const total = (try jsonText(arena, stats.totals[0])) orelse "?";
-                    const label: []const u8 = if (stats.names.len > 0) stats.names[0] else "total";
-                    try leaders.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ abbr, label, total }));
-                }
-                for (stats.athletes[0..@min(stats.athletes.len, 4)]) |entry| {
-                    const reference = entry.athlete orelse continue;
-                    const name: []const u8 = if (reference.displayName.len > 0)
-                        reference.displayName
-                    else if (reference.fullName.len > 0)
-                        reference.fullName
-                    else
-                        continue;
-                    if (entry.stats.len > 0) {
-                        const head = (try jsonText(arena, entry.stats[0])) orelse "";
-                        if (head.len > 0) {
-                            try leaders.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ name, head }));
-                            continue;
-                        }
-                    }
-                    try leaders.append(arena, name);
-                }
-            }
+    try topLeaders(arena, response.leaders, &leaders);
+    if (leaders.items.len == 0) {
+        if (response.boxscore) |boxscore| {
+            try boxscoreLeaders(arena, boxscore, &leaders);
         }
     }
 
@@ -1113,8 +1761,11 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
         if (info.venue) |building| {
             if (building.fullName.len > 0) venue = building.fullName;
         }
+        // ESPN reports 0 for unknown attendance (soccer); a zero crowd
+        // is "missing", never a "(0)" suffix downstream.
         attendance = switch (info.attendance) {
-            .integer => |n| n,
+            .integer => |n| if (n > 0) n else null,
+            .float => |f| if (f > 0) @intFromFloat(f) else null,
             else => null,
         };
     }
@@ -1123,7 +1774,13 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
     if (try summarySeries(arena, response, game.id)) |from_summary| {
         series = from_summary;
     } else {
-        series = try seriesFromSchedules(self, arena, endpoint, day[0..4], competition, game.id);
+        series = try seriesFromSchedules(self, arena, endpoint, hit.day[0..4], competition, game.id);
+    }
+
+    // depth: starting lineups from the batting group (baseball).
+    var lineups: std.ArrayList(core.detail.LineupSide) = .empty;
+    if (response.boxscore) |boxscore| {
+        try boxscoreLineups(arena, boxscore, &lineups);
     }
 
     // depth: box-score team totals ride the already-fetched summary payload.
@@ -1133,17 +1790,21 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
         .id = try copy(arena, game.id),
         .league = league.slug,
         .league_name = league.name,
-        .date = try copy(arena, day),
+        .date = try copy(arena, hit.day),
         .state = game.state,
         .status = game.status,
         .venue = venue,
         .attendance = attendance,
         .series = series,
+        // Zero new fetches: the board row already parsed this game's
+        // competition broadcasts above, so the detail copies it over.
+        .network = game.network,
         .participants = try participants.toOwnedSlice(arena),
         .situation = situation,
         .decisions = try decisions.toOwnedSlice(arena),
         .scoring_plays = try scoring_plays.toOwnedSlice(arena),
         .leaders = try leaders.toOwnedSlice(arena),
+        .lineups = try lineups.toOwnedSlice(arena),
         // depth: box-score team totals (optional; empty when not supplied).
         .team_stats = team_stats,
     };
@@ -1152,6 +1813,11 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
 const DetailFake = struct {
     summary_body: []const u8,
     board_body: []const u8,
+    /// Alternate board body served when the scoreboard URL carries
+    /// `board_alt_dates` (compact YYYYMMDD): models the ET-day board
+    /// differing from the UTC-day board for evening games.
+    board_alt_body: []const u8 = "",
+    board_alt_dates: []const u8 = "",
     sched_a_id: []const u8 = "",
     sched_a_body: []const u8 = "",
     sched_b_body: []const u8 = "",
@@ -1168,6 +1834,11 @@ const DetailFake = struct {
         }
         if (std.mem.indexOf(u8, url, "/scoreboard") != null) {
             self.board_calls += 1;
+            if (self.board_alt_body.len > 0 and self.board_alt_dates.len > 0 and
+                std.mem.indexOf(u8, url, self.board_alt_dates) != null)
+            {
+                return .{ .status = .ok, .body = try arena.dupe(u8, self.board_alt_body) };
+            }
             return .{ .status = .ok, .body = try arena.dupe(u8, self.board_body) };
         }
         if (std.mem.indexOf(u8, url, "/schedule") != null) {
@@ -1222,7 +1893,7 @@ test "fetchDetail enriches the board row with summary fields" {
     try std.testing.expectEqualStrings("Final", detail.status);
     try std.testing.expectEqualStrings("Citizens Bank Park", detail.venue.?);
     try std.testing.expectEqual(@as(i64, 42793), detail.attendance.?);
-    try std.testing.expectEqualStrings("ATL leads 2-1 (game 3 of 4)", detail.series.?);
+    try std.testing.expectEqualStrings("ATL leads season series 2-1 (game 3 of 4)", detail.series.?);
     try std.testing.expectEqual(@as(usize, 2), detail.participants.len);
     const home = detail.participants[1];
     try std.testing.expectEqualStrings("PHI", home.abbreviation);
@@ -1241,9 +1912,64 @@ test "fetchDetail enriches the board row with summary fields" {
     try std.testing.expectEqualStrings("0", detail.scoring_plays[0].away_score);
     try std.testing.expectEqualStrings("Riley tripled to center, Albies scored.", detail.scoring_plays[6].text);
     try std.testing.expect(detail.situation == null);
+    try std.testing.expect(detail.network == null);
     try std.testing.expect(detail.leaders.len >= 4);
     try std.testing.expectEqualStrings("ATL H-AB 10-35", detail.leaders[0]);
     try std.testing.expectEqualStrings("Drake Baldwin 2-4", detail.leaders[1]);
+}
+
+test "fetchDetail copies the board network with no extra fetch" {
+    const board =
+        \\{"events":[{"id":"9","name":"Atlanta Braves at Philadelphia Phillies","date":"2026-09-06T17:10Z","competitions":[{"id":"9","date":"2026-09-06T17:10Z","status":{"type":{"state":"pre","shortDetail":"7:05 PM ET"}},"broadcasts":[{"names":["FS1"]}],"competitors":[{"homeAway":"away","team":{"id":"15","displayName":"Atlanta Braves","abbreviation":"ATL"}},{"homeAway":"home","team":{"id":"22","displayName":"Philadelphia Phillies","abbreviation":"PHI"}}]}]}]}
+    ;
+    const summary =
+        \\{"header":{"competitions":[{"id":"9","date":"2026-09-06T17:10Z","status":{"type":{"state":"pre","shortDetail":"7:05 PM ET"}},"competitors":[{"id":"22","homeAway":"home","team":{"id":"22","displayName":"Philadelphia Phillies","abbreviation":"PHI"}},{"id":"15","homeAway":"away","team":{"id":"15","displayName":"Atlanta Braves","abbreviation":"ATL"}}]}]}}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "9");
+    try std.testing.expectEqualStrings("FS1", detail.network.?);
+    // One summary + one board fetch: the network rode the board payload.
+    try std.testing.expectEqual(@as(usize, 1), fake.summary_calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.board_calls);
+}
+
+const evening_summary_fixture =
+    \\{"header":{"competitions":[{"id":"401872656","date":"2026-09-10T00:20Z","status":{"type":{"state":"pre","shortDetail":"9/9 - 8:20 PM EDT","description":"Scheduled"}},"competitors":[{"id":"25","homeAway":"home","winner":false,"score":0,"team":{"id":"25","displayName":"Seattle Seahawks","abbreviation":"SEA"}},{"id":"17","homeAway":"away","winner":false,"score":0,"team":{"id":"17","displayName":"New England Patriots","abbreviation":"NE"}}]}]}}
+;
+
+const evening_board_fixture =
+    \\{"events":[{"id":"401872656","name":"New England Patriots at Seattle Seahawks","date":"2026-09-09T20:20Z","status":{"type":{"state":"pre","shortDetail":"9/9 - 8:20 PM EDT"}},"competitions":[{"competitors":[{"homeAway":"away","score":"0","winner":false,"team":{"id":"17","displayName":"New England Patriots","abbreviation":"NE"},"records":[{"type":"total","summary":"0-0"}]},{"homeAway":"home","score":"0","winner":false,"team":{"id":"25","displayName":"Seattle Seahawks","abbreviation":"SEA"},"records":[{"type":"total","summary":"0-0"}]}]}]}]}
+;
+
+test "fetchDetail finds evening games on the ET-day board" {
+    // 8:20 PM ET Sep 9 lands on Sep 10 UTC: the UTC-day board misses while
+    // the Eastern-day board (the one our links render from) holds the game.
+    // The pre-game summary carries no records, so the board row supplies
+    // them and the detail dates off the matched Eastern day.
+    var fake = DetailFake{
+        .summary_body = evening_summary_fixture,
+        .board_body = "{\"events\":[]}",
+        .board_alt_body = evening_board_fixture,
+        .board_alt_dates = "20260909",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("nfl").?, "401872656");
+    try std.testing.expectEqual(@as(usize, 1), fake.summary_calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.board_calls);
+    try std.testing.expectEqualStrings("401872656", detail.id);
+    try std.testing.expectEqualStrings("nfl", detail.league);
+    try std.testing.expectEqualStrings("2026-09-09", detail.date);
+    try std.testing.expectEqualStrings("pre", detail.state);
+    try std.testing.expectEqualStrings("9/9 - 8:20 PM EDT", detail.status);
+    try std.testing.expectEqual(@as(usize, 2), detail.participants.len);
+    try std.testing.expectEqualStrings("NE", detail.participants[0].abbreviation);
+    try std.testing.expectEqualStrings("SEA", detail.participants[1].abbreviation);
+    try std.testing.expectEqualStrings("0-0", detail.participants[1].record.?);
+    try std.testing.expectEqual(@as(usize, 0), detail.scoring_plays.len);
+    _ = try std.unicode.Utf8View.init(detail.status);
 }
 
 test "fetchDetail reports GameNotFound when the board lacks the id" {
@@ -1289,7 +2015,7 @@ test "fetchDetail derives the series from team schedules when the summary lacks 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "401816828");
-    try std.testing.expectEqualStrings("ATL leads 2-1 (game 3 of 4)", detail.series.?);
+    try std.testing.expectEqualStrings("ATL leads season series 2-1 (game 3 of 4)", detail.series.?);
 }
 
 test "fetchDetail derives live situation from the last play" {
@@ -1371,6 +2097,14 @@ const ScheduleCompetition = struct {
     date: []const u8 = "",
     status: ?Status = null,
     competitors: []const ScheduleCompetitor = &.{},
+    // ESPN marks scheduled games with no summary yet `false` (verified
+    // live: every 2026 NFL future game; every completed 2025 game `true`).
+    // Absent on older/sparser payloads, which means available.
+    boxscoreAvailable: ?bool = null,
+    // ESPN flags kickoffs with no set time yet (`false` with a midnight
+    // placeholder date; schema: "Whether the game time is valid").
+    // Absent on older/sparser payloads, which means a real time.
+    timeValid: ?bool = null,
 };
 const ScheduleCompetitor = struct {
     id: []const u8 = "",
@@ -1396,6 +2130,9 @@ const ScheduleAthlete = struct {
 const ParsedSchedule = struct {
     team: core.schedule.TeamInfo,
     events: []core.schedule.ScheduleEvent,
+    /// Ids whose kickoff ESPN marks unknown (`timeValid: false`): their
+    /// dates are midnight placeholders, rendered as TBD downstream.
+    unknown_time: []const []const u8,
 };
 
 fn resolveTeamId(body: []const u8, arena: std.mem.Allocator, abbrev: []const u8) !?[]const u8 {
@@ -1403,16 +2140,21 @@ fn resolveTeamId(body: []const u8, arena: std.mem.Allocator, abbrev: []const u8)
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
+    // Id-based resolution first (numeric route segments like /ncaaf/194),
+    // abbrev fallback second (case-insensitive, first match wins). Both
+    // scan the same list so one fetch serves either spelling.
+    var abbrev_match: ?[]const u8 = null;
     for (response.sports) |sport| {
         for (sport.leagues) |league| {
             for (league.teams) |entry| {
                 if (entry.team) |team| {
-                    if (std.ascii.eqlIgnoreCase(team.abbreviation, abbrev)) return team.id;
+                    if (std.mem.eql(u8, team.id, abbrev)) return team.id;
+                    if (abbrev_match == null and std.ascii.eqlIgnoreCase(team.abbreviation, abbrev)) abbrev_match = team.id;
                 }
             }
         }
     }
-    return null;
+    return abbrev_match;
 }
 
 fn scoreText(arena: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
@@ -1450,11 +2192,20 @@ fn parseSchedule(arena: std.mem.Allocator, body: []const u8, abbrev: []const u8)
     const header = response.team orelse ScheduleTeam{};
     const ours_id = header.id;
     var events: std.ArrayList(core.schedule.ScheduleEvent) = .empty;
+    var unknown_time: std.ArrayList([]const u8) = .empty;
     for (response.events) |event| {
         if (event.competitions.len == 0) continue;
         // Event-level status is always null; the competition level is
         // authoritative (same rule as the scoreboard path).
         const competition = event.competitions[0];
+        const event_id = if (competition.id.len > 0) competition.id else event.id;
+        // Only an explicit `false` marks the time unknown: a missing flag
+        // (older or sparser payloads) keeps the historical
+        // format-the-timestamp behavior, so unannotated leagues never
+        // lose their kickoff times.
+        if (competition.timeValid) |valid| {
+            if (!valid) try unknown_time.append(arena, event_id);
+        }
         const status_type: StatusType = if (competition.status) |status| status.type else StatusType{};
         var ours: ?ScheduleCompetitor = null;
         var opp: ?ScheduleCompetitor = null;
@@ -1481,7 +2232,7 @@ fn parseSchedule(arena: std.mem.Allocator, body: []const u8, abbrev: []const u8)
             }
         }
         try events.append(arena, .{
-            .id = if (competition.id.len > 0) competition.id else event.id,
+            .id = event_id,
             .date = if (competition.date.len > 0) competition.date else event.date,
             .opponent_abbrev = opp_team.abbreviation,
             .opponent_name = opp_team.displayName,
@@ -1503,15 +2254,23 @@ fn parseSchedule(arena: std.mem.Allocator, body: []const u8, abbrev: []const u8)
             .standing_summary = header.standingSummary,
         },
         .events = try events.toOwnedSlice(arena),
+        .unknown_time = try unknown_time.toOwnedSlice(arena),
     };
 }
 
 /// Upcoming display: `"vs ATL 5:05 PM"` / `"at NYM 7:15 PM"` (US Eastern,
 /// converted from the UTC ISO timestamp via `core.date`, EDT/EST by the rule
-/// at the game instant). Falls back to the raw UTC wall time when the
-/// timestamp shape is unknown, and to the calendar date when no time parses.
-fn upcomingResult(arena: std.mem.Allocator, event: core.schedule.ScheduleEvent) ![]u8 {
+/// at the game instant). Kickoffs ESPN marks unknown (`timeValid: false`,
+/// threaded in as `time_unknown`) render `"vs ILL TBD"`: the payload date
+/// is a midnight placeholder, so formatting it would invent a 12:00 AM
+/// kickoff (seen live: ncaaf/OSU 09-26 vs ILL). Falls back to the raw UTC
+/// wall time when the timestamp shape is unknown, and to the calendar date
+/// when no time parses.
+fn upcomingResult(arena: std.mem.Allocator, event: core.schedule.ScheduleEvent, time_unknown: bool) ![]u8 {
     const versus = if (std.mem.eql(u8, event.home_away, "away")) "at" else "vs";
+    if (time_unknown) {
+        return std.fmt.allocPrint(arena, "{s} {s} TBD", .{ versus, event.opponent_abbrev });
+    }
     if (event.date.len >= 16 and event.date[13] == ':') {
         var hour = std.fmt.parseInt(u8, event.date[11..13], 10) catch {
             return std.fmt.allocPrint(arena, "{s} {s} {s}", .{ versus, event.opponent_abbrev, event.date });
@@ -1555,7 +2314,15 @@ fn finalResult(arena: std.mem.Allocator, event: core.schedule.ScheduleEvent) ![]
     return std.fmt.allocPrint(arena, "F {s}-{s}", .{ event.our_score, event.opp_score });
 }
 
-fn gameRefFromEvent(arena: std.mem.Allocator, event: core.schedule.ScheduleEvent) !core.schedule.GameRef {
+/// Ids ESPN flagged with unknown kickoffs (`timeValid: false`, collected
+/// at parse) still carry their schedule ids downstream, so the upcoming
+/// formatter can tell placeholder midnights from real ones.
+fn timeUnknown(ids: []const []const u8, id: []const u8) bool {
+    for (ids) |known| if (std.mem.eql(u8, known, id)) return true;
+    return false;
+}
+
+fn gameRefFromEvent(arena: std.mem.Allocator, event: core.schedule.ScheduleEvent, unknown_time: []const []const u8) !core.schedule.GameRef {
     const result = if (std.mem.eql(u8, event.state, "post"))
         try finalResult(arena, event)
     else if (std.mem.eql(u8, event.state, "in"))
@@ -1563,8 +2330,11 @@ fn gameRefFromEvent(arena: std.mem.Allocator, event: core.schedule.ScheduleEvent
         // must not repeat the opponent the way upcoming results do.
         try liveScheduleResult(arena, event)
     else
-        try upcomingResult(arena, event);
+        try upcomingResult(arena, event, timeUnknown(unknown_time, event.id));
     return .{
+        // Game ids always link: detail renders board-backed previews for
+        // games without a summary yet and 404s gracefully only for truly
+        // unknown ids, so scheduled games stay navigable (Next 5 links).
         .id = event.id,
         .date = event.date,
         .opponent_abbrev = event.opponent_abbrev,
@@ -1577,6 +2347,21 @@ fn gameRefFromEvent(arena: std.mem.Allocator, event: core.schedule.ScheduleEvent
         .result = result,
         .probable = event.probable,
     };
+}
+
+/// Flag upcoming rows falling on today's Eastern calendar day (`pre`
+/// only): renderers surface them in a top-center Today section instead
+/// of only inside Next 5. A midnight-UTC timestamp still flags when its
+/// Eastern day is today (evening games), and vice versa. Unparseable
+/// dates simply stay unflagged.
+fn markTodayGames(arena: std.mem.Allocator, games: []core.schedule.GameRef, today_et: []const u8) !void {
+    for (games) |*game| {
+        if (!std.mem.eql(u8, game.state, "pre")) continue;
+        const epoch = core.date.parseTimestampUTC(game.date) orelse continue;
+        const et_day = try core.date.todayInTz(arena, epoch, core.date.etOffsetMinutes(epoch));
+        defer arena.free(et_day);
+        game.today = std.mem.eql(u8, et_day, today_et);
+    }
 }
 
 /// Live display from schedule scores alone: `"{our}-{opp} {status}"` (the
@@ -1624,7 +2409,12 @@ fn fetchTeamImpl(self: EspnAdapter, arena: std.mem.Allocator, league: *const cor
     const today = try self.today(arena);
     const season = today[0..4];
 
-    const teams_body = try adapterFetchUrl(self, arena, try espn.buildTeamsUrl(arena, self.base_url, endpoint.sport, endpoint.league));
+    // The default teams endpoint pages at 50 entries (verified live:
+    // NCAAF's list omits Ohio State), so college lookups 404. A large
+    // limit returns the whole membership (761 for NCAAF) in one fetch;
+    // pro leagues are unaffected beyond a bigger (cached) body.
+    const teams_url = try std.fmt.allocPrint(arena, "{s}?limit=1000", .{try espn.buildTeamsUrl(arena, self.base_url, endpoint.sport, endpoint.league)});
+    const teams_body = try adapterFetchUrl(self, arena, teams_url);
     const team_id = (try resolveTeamId(teams_body, arena, abbrev)) orelse return error.TeamNotFound;
 
     var parsed = try parseSchedule(arena, try adapterFetchUrl(
@@ -1645,13 +2435,13 @@ fn fetchTeamImpl(self: EspnAdapter, arena: std.mem.Allocator, league: *const cor
     const split = try core.schedule.splitSchedule(arena, parsed.events, today);
     var next: std.ArrayList(core.schedule.GameRef) = .empty;
     for (split.upcoming[0..@min(split.upcoming.len, 5)]) |event| {
-        try next.append(arena, try gameRefFromEvent(arena, event));
+        try next.append(arena, try gameRefFromEvent(arena, event, parsed.unknown_time));
     }
     var last: std.ArrayList(core.schedule.GameRef) = .empty;
     var i: usize = split.past.len;
     while (i > 0 and last.items.len < 5) {
         i -= 1;
-        try last.append(arena, try gameRefFromEvent(arena, split.past[i]));
+        try last.append(arena, try gameRefFromEvent(arena, split.past[i], parsed.unknown_time));
     }
 
     var live: ?core.schedule.GameRef = null;
@@ -1679,15 +2469,23 @@ fn fetchTeamImpl(self: EspnAdapter, arena: std.mem.Allocator, league: *const cor
         var j: usize = split.past.len - last.items.len;
         while (j > 0) {
             j -= 1;
-            try extra_past.append(arena, try gameRefFromEvent(arena, split.past[j]));
+            try extra_past.append(arena, try gameRefFromEvent(arena, split.past[j], parsed.unknown_time));
         }
     }
     var extra_next: std.ArrayList(core.schedule.GameRef) = .empty;
     if (split.upcoming.len > next.items.len) {
         for (split.upcoming[next.items.len..]) |event| {
-            try extra_next.append(arena, try gameRefFromEvent(arena, event));
+            try extra_next.append(arena, try gameRefFromEvent(arena, event, parsed.unknown_time));
         }
     }
+    // Flag today's upcoming rows top-center: Eastern calendar day derived
+    // from each event's timestamp (evening UTC stamps land on the played
+    // day), `pre` only so finals stay in Last and live rows under LIVE
+    // NOW. Renderers surface flagged rows in a Today section and skip
+    // them in Next/Later below; arrays keep schedule order regardless.
+    const today_et = try core.date.todayET(arena, self.clock(self.io));
+    try markTodayGames(arena, next.items, today_et);
+    try markTodayGames(arena, extra_next.items, today_et);
 
     return .{
         .league = league.slug,
@@ -1710,6 +2508,7 @@ const TeamFixtureState = struct {
     schedule_calls: usize = 0,
     first_schedule_url: ?[]const u8 = null,
     last_schedule_url: ?[]const u8 = null,
+    teams_url: ?[]const u8 = null,
 
     fn dispatch(ptr: *anyopaque, arena: std.mem.Allocator, url: []const u8, extra_headers: []const std.http.Header) anyerror!espn.FetchResult {
         _ = extra_headers;
@@ -1725,6 +2524,7 @@ const TeamFixtureState = struct {
             self.last_schedule_url = seen;
             return .{ .status = .ok, .body = try arena.dupe(u8, self.schedule_body) };
         }
+        self.teams_url = try arena.dupe(u8, url);
         return .{ .status = .ok, .body = try arena.dupe(u8, self.teams_body) };
     }
 
@@ -1846,6 +2646,90 @@ const team_fixture_schedule_empty =
 // Supported sports: football, basketball, baseball, hockey, soccer (resolved
 // through the same `endpointFor` sport/league keys as the scoreboard, so a
 // league without a mapping — or a mapped sport ESPN has no table for, such
+// ---- League team list (additive; existing fns above are untouched) ----
+
+/// Team picker payload behind `GET /api/v1/{league}/teams`: one ESPN
+/// teams fetch (same `?limit=1000` shape as the team view, so college
+/// memberships arrive whole), mapped to id/abbrev/name rows in provider
+/// order. No record: the teams payload carries none, and per-team records
+/// would cost one schedule fetch per team instead of this single call.
+/// Empty membership yields an empty list, never an error.
+pub fn fetchTeams(adapter: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League) !core.schedule.TeamList {
+    const endpoint = endpointFor(league.slug) orelse return error.UnsupportedLeague;
+    const url = try std.fmt.allocPrint(arena, "{s}?limit=1000", .{try espn.buildTeamsUrl(arena, adapter.base_url, endpoint.sport, endpoint.league)});
+    return parseTeamList(arena, league, try adapterFetchUrl(adapter, arena, url));
+}
+
+pub fn parseTeamList(arena: std.mem.Allocator, league: *const core.leagues.League, body: []const u8) !core.schedule.TeamList {
+    const response = try std.json.parseFromSliceLeaky(TeamListResponse, arena, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    var teams: std.ArrayList(core.schedule.TeamListEntry) = .empty;
+    for (response.sports) |sport| {
+        for (sport.leagues) |entrant| {
+            for (entrant.teams) |entry| {
+                const team = entry.team orelse continue;
+                if (team.id.len == 0) continue;
+                try teams.append(arena, .{
+                    .id = team.id,
+                    .abbrev = team.abbreviation,
+                    .name = if (team.displayName.len > 0) team.displayName else "Unknown",
+                });
+            }
+        }
+    }
+    return .{
+        .league = league.slug,
+        .league_name = league.name,
+        .teams = try teams.toOwnedSlice(arena),
+        .source = "site.api.espn.com",
+    };
+}
+
+test "parseTeamList maps every team in provider order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const list = try parseTeamList(arena_state.allocator(), core.leagues.find("mlb").?, team_fixture_teams);
+    try std.testing.expectEqualStrings("mlb", list.league);
+    try std.testing.expectEqualStrings("MLB", list.league_name);
+    try std.testing.expectEqualStrings("1", list.schema_version);
+    try std.testing.expectEqualStrings("site.api.espn.com", list.source);
+    try std.testing.expectEqual(@as(usize, 2), list.teams.len);
+    try std.testing.expectEqualStrings("22", list.teams[0].id);
+    try std.testing.expectEqualStrings("PHI", list.teams[0].abbrev);
+    try std.testing.expectEqualStrings("Philadelphia Phillies", list.teams[0].name);
+    try std.testing.expectEqualStrings("ATL", list.teams[1].abbrev);
+}
+
+test "parseTeamList tolerates empty and teamless payloads" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const mlb = core.leagues.find("mlb").?;
+    const empty = try parseTeamList(arena, mlb, "{\"sports\":[]}");
+    try std.testing.expectEqual(@as(usize, 0), empty.teams.len);
+    try std.testing.expectEqualStrings("mlb", empty.league);
+    const teamless = try parseTeamList(arena, mlb, "{\"sports\":[{\"leagues\":[{\"teams\":[{},{\"team\":{\"id\":\"\"}}]}]}]}");
+    try std.testing.expectEqual(@as(usize, 0), teamless.teams.len);
+}
+
+test "fetchTeams hits the teams endpoint with the college-sized limit" {
+    var fake = TeamFixtureState{
+        .teams_body = team_fixture_teams,
+        .schedule_body = team_fixture_schedule,
+        .board_body = team_fixture_board,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const list = try fetchTeams(teamTestAdapter(&fake), arena_state.allocator(), core.leagues.find("mlb").?);
+    try std.testing.expectEqual(@as(usize, 2), list.teams.len);
+    try std.testing.expectEqualStrings(
+        "https://example.test/base/sports/baseball/mlb/teams?limit=1000",
+        fake.teams_url.?,
+    );
+}
+
 // as tennis, racing, MMA, golf — fails with `error.UnsupportedLeague`
 // without ever contacting upstream). The serve layer maps that to 404
 // ("standings unavailable for league"); a non-200 upstream is
@@ -2289,8 +3173,8 @@ const detail_summary_minimal =
 ;
 
 const detail_board_minimal =
- \\{"events":[{"id":"7","name":"Away at Home","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"7","date":"2026-09-06T17:10Z","competitors":[{"homeAway":"away","score":"1","winner":true,"team":{"id":"a","displayName":"Away","abbreviation":"AWY"}},{"homeAway":"home","score":"0","winner":false,"team":{"id":"h","displayName":"Home","abbreviation":"HME"}}]}]}]}
- ;
+    \\{"events":[{"id":"7","name":"Away at Home","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"7","date":"2026-09-06T17:10Z","competitors":[{"homeAway":"away","score":"1","winner":true,"team":{"id":"a","displayName":"Away","abbreviation":"AWY"}},{"homeAway":"home","score":"0","winner":false,"team":{"id":"h","displayName":"Home","abbreviation":"HME"}}]}]}]}
+;
 
 fn schedEvent(state: []const u8, our_score: []const u8, opp_score: []const u8, won: ?bool) core.schedule.ScheduleEvent {
     return .{
@@ -2340,21 +3224,21 @@ test "upcoming times read Eastern, not UTC" {
     // The reported NFL kickoff: Sept 13 8:20 PM ET is 09-14T00:20Z.
     var sept = base;
     sept.date = "2026-09-14T00:20Z";
-    try std.testing.expectEqualStrings("vs DAL 8:20 PM", try upcomingResult(arena, sept));
+    try std.testing.expectEqualStrings("vs DAL 8:20 PM", try upcomingResult(arena, sept, false));
     // Away sides and the EDT offset likewise shift back four hours.
     var away = base;
     away.home_away = "away";
     away.opponent_abbrev = "PHI";
     away.date = "2026-09-08T22:40Z";
-    try std.testing.expectEqualStrings("at PHI 6:40 PM", try upcomingResult(arena, away));
+    try std.testing.expectEqualStrings("at PHI 6:40 PM", try upcomingResult(arena, away, false));
     // January reads EST: 02:30Z is 9:30 PM the evening before.
     var jan = base;
     jan.date = "2026-01-15T02:30Z";
-    try std.testing.expectEqualStrings("vs DAL 9:30 PM", try upcomingResult(arena, jan));
+    try std.testing.expectEqualStrings("vs DAL 9:30 PM", try upcomingResult(arena, jan, false));
     // Unparsable timestamps keep the old fallbacks, never an error.
     var bad = base;
     bad.date = "sometime";
-    try std.testing.expectEqualStrings("vs DAL sometime", try upcomingResult(arena, bad));
+    try std.testing.expectEqualStrings("vs DAL sometime", try upcomingResult(arena, bad, false));
 }
 
 test "live schedule rows carry no opponent repeat in the result" {
@@ -2363,11 +3247,11 @@ test "live schedule rows carry no opponent repeat in the result" {
     const arena = arena_state.allocator();
     var live = schedEvent("in", "2", "3", null);
     live.status = "Top 9th";
-    const with_scores = try gameRefFromEvent(arena, live);
+    const with_scores = try gameRefFromEvent(arena, live, &.{});
     try std.testing.expectEqualStrings("2-3 Top 9th", with_scores.result);
     var unscored = schedEvent("in", "", "", null);
     unscored.status = "Top 9th";
-    const bare = try gameRefFromEvent(arena, unscored);
+    const bare = try gameRefFromEvent(arena, unscored, &.{});
     try std.testing.expectEqualStrings("Top 9th", bare.result);
 }
 
@@ -2407,4 +3291,942 @@ test "fetchTeam partitions by completion across interleaved dates" {
     try std.testing.expectEqualStrings("vs ATL 1:05 PM", view.next[2].result);
     try std.testing.expectEqual(@as(usize, 0), view.extra_past.len);
     try std.testing.expectEqual(@as(usize, 0), view.extra_next.len);
+}
+
+// ---- Data-quality lane (appended; existing tests above untouched) ----
+//
+// 1. College teams paginate: the default teams endpoint serves 50 entries
+//    (NCAAF omits Ohio State), so abbrev lookup 404'd. The provider now
+//    requests `?limit=1000` (761 for NCAAF, verified live) and resolves
+//    numeric segments by team id with abbrev fallback.
+// 2. Scheduled games with no summary yet (ESPN `boxscoreAvailable: false`,
+//    verified live: all 2026 NFL futures false, all completed 2025 true)
+//    map to id-less `GameRef`s — plain text in every team view, stable JSON.
+// 3. `boxTeamStats` filters exact generic counters and maps the flat
+//    football shape (`label`/`displayValue` per entry).
+// 4. Season-series wording stays modest; trivial (<=1 game) series omit.
+// 5. NBA schedule payloads carry no record/standing anywhere (verified live
+//    2026-09-09: header and competitors alike) — ESPN-thin, pinned here.
+// 6. Football summaries ship `scoringPlays` (not `plays`) and top-level
+//    `leaders`; boxscore groups key columns by stat id (`keys`, no `names`).
+
+const ncaaf_teams_two_osu =
+    \\{"sports":[{"leagues":[{"teams":[{"team":{"id":"194","abbreviation":"OSU","displayName":"Ohio State Buckeyes"}},{"team":{"id":"3161","abbreviation":"OSU","displayName":"Ohio State Newark Titans"}}]}]}]}
+;
+
+const ncaaf_osu_schedule =
+    \\{"team":{"id":"194","abbreviation":"OSU","displayName":"Ohio State Buckeyes","recordSummary":"1-0"},"events":[
+    \\{"id":"401858432","date":"2026-09-05T16:30Z","competitions":[{"id":"401858432","date":"2026-09-05T16:30Z","status":{"type":{"state":"post","shortDetail":"Final"}},"boxscoreAvailable":true,"competitors":[{"homeAway":"home","winner":true,"score":{"displayValue":"48"},"team":{"id":"194","abbreviation":"OSU","displayName":"Ohio State Buckeyes"},"probables":[]},{"homeAway":"away","winner":false,"score":{"displayValue":"10"},"team":{"id":"2050","abbreviation":"BALL","displayName":"Ball State Cardinals"},"probables":[]}]}]},
+    \\{"id":"401858500","date":"2026-09-12T19:30Z","competitions":[{"id":"401858500","date":"2026-09-12T19:30Z","status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"boxscoreAvailable":false,"competitors":[{"homeAway":"away","team":{"id":"194","abbreviation":"OSU","displayName":"Ohio State Buckeyes"},"probables":[]},{"homeAway":"home","team":{"id":"999","abbreviation":"XYZ","displayName":"X Y Zed"},"probables":[]}]}]}
+    \\]}
+;
+
+test "fetchTeam resolves college abbrevs past the 50-team page" {
+    var fake = TeamFixtureState{
+        .teams_body = ncaaf_teams_two_osu,
+        .schedule_body = ncaaf_osu_schedule,
+        .board_body = team_fixture_board,
+        .fail_board = true, // schedule-only; live join off.
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const view = try fetchTeam(teamTestAdapter(&fake), arena_state.allocator(), core.leagues.find("ncaaf").?, "OSU");
+    // Full membership in one fetch, first abbrev match wins.
+    try std.testing.expect(std.mem.indexOf(u8, fake.teams_url.?, "limit=1000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fake.first_schedule_url.?, "/teams/194/") != null);
+    try std.testing.expectEqualStrings("Ohio State Buckeyes", view.team.name);
+    try std.testing.expectEqualStrings("1-0", view.team.record_summary.?);
+    try std.testing.expectEqualStrings("W 48-10", view.last[0].result);
+}
+
+test "fetchTeam resolves numeric ids with abbrev fallback" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Numeric segment matches by id even when the abbrev differs.
+    try std.testing.expectEqualStrings("194", (try resolveTeamId(ncaaf_teams_two_osu, arena, "194")).?);
+    // Abbrev still matches (first of the duplicate OSU entries).
+    try std.testing.expectEqualStrings("194", (try resolveTeamId(ncaaf_teams_two_osu, arena, "osu")).?);
+    // Unknown either way stays a 404, never a schedule fetch.
+    try std.testing.expect(try resolveTeamId(ncaaf_teams_two_osu, arena, "9999") == null);
+    var fake = TeamFixtureState{
+        .teams_body = ncaaf_teams_two_osu,
+        .schedule_body = ncaaf_osu_schedule,
+        .board_body = team_fixture_board,
+        .fail_board = true,
+    };
+    const by_id = try fetchTeam(teamTestAdapter(&fake), arena, core.leagues.find("ncaaf").?, "194");
+    try std.testing.expectEqualStrings("OSU", by_id.team.abbrev);
+    try std.testing.expectError(
+        error.TeamNotFound,
+        fetchTeam(teamTestAdapter(&fake), arena, core.leagues.find("ncaaf").?, "9999"),
+    );
+}
+
+test "fetchTeam keeps ids linkable for pre-summary games" {
+    var fake = TeamFixtureState{
+        .teams_body = ncaaf_teams_two_osu,
+        .schedule_body = ncaaf_osu_schedule,
+        .board_body = team_fixture_board,
+        .fail_board = true,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const view = try fetchTeam(teamTestAdapter(&fake), arena_state.allocator(), core.leagues.find("ncaaf").?, "OSU");
+    // Completed game keeps its link; the scheduled future keeps its id too:
+    // detail renders board-backed previews for games without a summary
+    // yet and 404s gracefully only for truly unknown ids, so upcoming
+    // games stay navigable (Next 5 links).
+    try std.testing.expectEqualStrings("401858432", view.last[0].id);
+    try std.testing.expectEqual(@as(usize, 1), view.next.len);
+    try std.testing.expectEqualStrings("401858500", view.next[0].id);
+    try std.testing.expectEqualStrings("at XYZ 3:30 PM", view.next[0].result);
+    try std.testing.expectEqualStrings("XYZ", view.next[0].opponent_abbrev);
+}
+
+test "fetchTeam flags today's upcoming rows Eastern" {
+    // Fake today is 2026-09-07T00:00Z: Eastern Sep 6. The 19:05Z row and
+    // the 02:00Z row both fall on Sep 6 ET (the evening edge); 15:00Z is
+    // Sep 7 ET. The completed row never flags, whatever its date.
+    const sched =
+        \\{"team":{"id":"22","abbreviation":"PHI","displayName":"Philadelphia Phillies"},"events":[{"id":"done","date":"2026-09-06T15:00Z","competitions":[{"id":"done","date":"2026-09-06T15:00Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"homeAway":"home","team":{"id":"22","abbreviation":"PHI","displayName":"Philadelphia Phillies"},"score":{"displayValue":"5"},"winner":true},{"homeAway":"away","team":{"id":"1","abbreviation":"NYM","displayName":"New York Mets"},"score":{"displayValue":"3"},"winner":false}]}]},{"id":"t1","date":"2026-09-06T19:05Z","competitions":[{"id":"t1","date":"2026-09-06T19:05Z","status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"competitors":[{"homeAway":"home","team":{"id":"22","abbreviation":"PHI","displayName":"Philadelphia Phillies"}},{"homeAway":"away","team":{"id":"1","abbreviation":"NYM","displayName":"New York Mets"}}]}]},{"id":"t2","date":"2026-09-07T02:00Z","competitions":[{"id":"t2","date":"2026-09-07T02:00Z","status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"competitors":[{"homeAway":"home","team":{"id":"22","abbreviation":"PHI","displayName":"Philadelphia Phillies"}},{"homeAway":"away","team":{"id":"1","abbreviation":"NYM","displayName":"New York Mets"}}]}]},{"id":"t3","date":"2026-09-07T15:00Z","competitions":[{"id":"t3","date":"2026-09-07T15:00Z","status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"competitors":[{"homeAway":"home","team":{"id":"22","abbreviation":"PHI","displayName":"Philadelphia Phillies"}},{"homeAway":"away","team":{"id":"1","abbreviation":"NYM","displayName":"New York Mets"}}]}]}]}
+    ;
+
+    var fake = TeamFixtureState{
+        .teams_body = team_fixture_teams,
+        .schedule_body = sched,
+        .board_body = team_fixture_board,
+        .fail_board = true,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const view = try fetchTeam(teamTestAdapter(&fake), arena_state.allocator(), core.leagues.find("mlb").?, "PHI");
+    try std.testing.expectEqual(@as(usize, 1), view.last.len);
+    try std.testing.expect(!view.last[0].today);
+    try std.testing.expectEqual(@as(usize, 3), view.next.len);
+    try std.testing.expect(view.next[0].today);
+    try std.testing.expect(view.next[1].today);
+    try std.testing.expect(!view.next[2].today);
+}
+
+test "junk team-stats filter pins the exact generic counters" {
+    try std.testing.expectEqual(@as(usize, 2), junk_team_stats.len);
+    try std.testing.expectEqualStrings("Games Played", junk_team_stats[0]);
+    try std.testing.expectEqualStrings("Team Games Played", junk_team_stats[1]);
+    try std.testing.expect(isJunkTeamStat("atBats", "At Bats", "") == false);
+    try std.testing.expect(isJunkTeamStat("wins", "Wins", "") == false);
+}
+
+test "detailFetch filters junk counters and maps the flat shape" {
+    const summary =
+        \\{"header":{"competitions":[{"id":"9","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"a","homeAway":"away","winner":true,"score":5,"team":{"id":"a","displayName":"Away","abbreviation":"AWY"}},{"id":"h","homeAway":"home","winner":false,"score":4,"team":{"id":"h","displayName":"Home","abbreviation":"HME"}}]}]},"boxscore":{"teams":[{"team":{"id":"a","abbreviation":"AWY"},"statistics":[{"name":"batting","displayName":"Batting","stats":[{"name":"gamesPlayed","displayName":"Games Played","displayValue":"1"},{"name":"atBats","displayName":"At Bats","displayValue":"35"}]}]},{"team":{"id":"h","abbreviation":"HME"},"statistics":[{"name":"gp","displayName":"GP","displayValue":"1","label":"Team Games Played"},{"name":"totalYards","displayValue":"165","label":"Total Yards"}]}]}}
+    ;
+    const board =
+        \\{"events":[{"id":"9","name":"Away at Home","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"9","date":"2026-09-06T17:10Z","competitors":[{"homeAway":"away","score":"5","winner":true,"team":{"id":"a","displayName":"Away","abbreviation":"AWY"}},{"homeAway":"home","score":"4","winner":false,"team":{"id":"h","displayName":"Home","abbreviation":"HME"}}]}]}]}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "9");
+    // Grouped junk skipped, grouped legit kept; flat junk skipped by label,
+    // flat legit mapped via label.
+    try std.testing.expectEqual(@as(usize, 2), detail.team_stats.len);
+    try std.testing.expectEqualStrings("AWY At Bats 35", detail.team_stats[0]);
+    try std.testing.expectEqualStrings("HME Total Yards 165", detail.team_stats[1]);
+}
+
+const series_board =
+    \\{"events":[{"id":"g7","name":"Boston at Someone","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"g7","date":"2026-09-06T17:10Z","competitors":[{"homeAway":"away","score":"5","winner":true,"team":{"id":"a","displayName":"Boston","abbreviation":"BOS"}},{"homeAway":"home","score":"1","winner":false,"team":{"id":"h","displayName":"Someone","abbreviation":"SOM"}}]}]}]}
+;
+
+test "seasonseries wins phrasing stays modest" {
+    const summary =
+        \\{"header":{"competitions":[{"id":"g7","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"a","homeAway":"away","winner":true,"score":5,"team":{"id":"a","displayName":"Boston","abbreviation":"BOS"}},{"id":"h","homeAway":"home","winner":false,"score":1,"team":{"id":"h","displayName":"Someone","abbreviation":"SOM"}}]}]},"seasonseries":[{"summary":"BOS wins series 3-1","completed":true,"totalCompetitions":4,"events":[{"id":"g4"},{"id":"g5"},{"id":"g6"},{"id":"g7"}]}]}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = series_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "g7");
+    try std.testing.expectEqualStrings("BOS won season series 3-1 (game 4 of 4)", detail.series.?);
+    // Answered from the summary: no schedule derivation fetches.
+    try std.testing.expectEqual(@as(usize, 0), fake.sched_calls);
+}
+
+test "trivial series suppress to null in both builders" {
+    // Summary path: a lone game is not a series.
+    const single_summary =
+        \\{"header":{"competitions":[{"id":"g7","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"a","homeAway":"away","winner":true,"score":5,"team":{"id":"a","displayName":"Boston","abbreviation":"BOS"}},{"id":"h","homeAway":"home","winner":false,"score":1,"team":{"id":"h","displayName":"Someone","abbreviation":"SOM"}}]}]},"seasonseries":[{"summary":"BOS leads series 1-0","completed":false,"totalCompetitions":1,"events":[{"id":"g7"}]}]}
+    ;
+    // Schedule fallback path: any fetch problem (here 404) also omits.
+    var fake = DetailFake{ .summary_body = single_summary, .board_body = series_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "g7");
+    try std.testing.expect(detail.series == null);
+
+    // Schedule-derived path: a one-game block is a matchup, not a series.
+    const bare_summary =
+        \\{"header":{"competitions":[{"id":"solo","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"a","homeAway":"away","winner":true,"score":5,"team":{"id":"a","displayName":"Boston","abbreviation":"BOS"}},{"id":"h","homeAway":"home","winner":false,"score":1,"team":{"id":"h","displayName":"Someone","abbreviation":"SOM"}}]}]}}
+    ;
+    const solo_board =
+        \\{"events":[{"id":"solo","name":"Boston at Someone","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"solo","date":"2026-09-06T17:10Z","competitors":[{"homeAway":"away","score":"5","winner":true,"team":{"id":"a","displayName":"Boston","abbreviation":"BOS"}},{"homeAway":"home","score":"1","winner":false,"team":{"id":"h","displayName":"Someone","abbreviation":"SOM"}}]}]}]}
+    ;
+    const solo_sched =
+        \\{"events":[{"id":"solo","competitions":[{"competitors":[{"winner":true,"team":{"id":"a","abbreviation":"BOS"}},{"winner":false,"team":{"id":"h","abbreviation":"SOM"}}]}]}]}
+    ;
+    var fake2 = DetailFake{
+        .summary_body = bare_summary,
+        .board_body = solo_board,
+        .sched_a_id = "/teams/a/",
+        .sched_a_body = solo_sched,
+        .sched_b_body = solo_sched,
+    };
+    const solo = try detailAdapter(&fake2).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "solo");
+    try std.testing.expect(solo.series == null);
+}
+
+test "playoff series wording passes through" {
+    const summary =
+        \\{"header":{"competitions":[{"id":"g7","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"series":[{"summary":"BOS wins series 4-2","completed":true,"totalCompetitions":7,"events":[{"id":"g1"},{"id":"g2"},{"id":"g3"},{"id":"g4"},{"id":"g5"},{"id":"g6"},{"id":"g7"}]}],"competitors":[{"id":"a","homeAway":"away","winner":true,"score":5,"team":{"id":"a","displayName":"Boston","abbreviation":"BOS"}},{"id":"h","homeAway":"home","winner":false,"score":1,"team":{"id":"h","displayName":"Someone","abbreviation":"SOM"}}]}]}}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = series_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "g7");
+    try std.testing.expectEqualStrings("BOS wins series 4-2 (game 7 of 7)", detail.series.?);
+    try std.testing.expectEqual(@as(usize, 0), fake.sched_calls);
+}
+
+test "schedule-derived series uses season phrasing" {
+    const summary =
+        \\{"header":{"competitions":[{"id":"401816828","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"22","homeAway":"home","winner":false,"score":4,"team":{"id":"22","displayName":"Philadelphia Phillies","abbreviation":"PHI"}},{"id":"15","homeAway":"away","winner":true,"score":5,"team":{"id":"15","displayName":"Atlanta Braves","abbreviation":"ATL"}}]}]},"plays":null}
+    ;
+    const tied_sched =
+        \\{"events":[{"id":"401816798","competitions":[{"competitors":[{"winner":false,"team":{"id":"22","abbreviation":"PHI"}},{"winner":true,"team":{"id":"15","abbreviation":"ATL"}}]}]},{"id":"401816813","competitions":[{"competitors":[{"winner":true,"team":{"id":"22","abbreviation":"PHI"}},{"winner":false,"team":{"id":"15","abbreviation":"ATL"}}]}]},{"id":"401816828","competitions":[{"competitors":[{"winner":false,"team":{"id":"22","abbreviation":"PHI"}},{"winner":true,"team":{"id":"15","abbreviation":"ATL"}}]}]},{"id":"401816843","competitions":[{"competitors":[{"team":{"id":"22","abbreviation":"PHI"}},{"team":{"id":"15","abbreviation":"ATL"}}]}]}]}
+    ;
+    var fake = DetailFake{
+        .summary_body = summary,
+        .board_body = detail_board_fixture,
+        .sched_a_id = "/teams/22/",
+        .sched_a_body = tied_sched,
+        .sched_b_body = tied_sched,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    // 2-1 block omits the unplayed finale: leader phrasing, same suffix.
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "401816828");
+    try std.testing.expectEqualStrings("ATL leads season series 2-1 (game 3 of 4)", detail.series.?);
+}
+
+const nba_thin_schedule =
+    \\{"team":{"id":"2","abbreviation":"BOS","displayName":"Boston Celtics"},"events":[
+    \\{"id":"401809936","date":"2025-10-22T23:30Z","competitions":[{"id":"401809936","date":"2025-10-22T23:30Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"homeAway":"home","winner":false,"score":{"value":116,"displayValue":"116"},"team":{"id":"2","abbreviation":"BOS","displayName":"Boston Celtics"},"probables":[]},{"homeAway":"away","winner":true,"score":{"value":117,"displayValue":"117"},"team":{"id":"23","abbreviation":"PHI","displayName":"Philadelphia 76ers"},"probables":[]}]}]}
+    \\]}
+;
+
+const nba_thin_teams =
+    \\{"sports":[{"leagues":[{"teams":[{"team":{"id":"2","abbreviation":"BOS","displayName":"Boston Celtics"}}]}]}]}
+;
+
+test "fetchTeam renders ESPN-thin NBA payloads without record or standing" {
+    // Live 2026-09-09 shape: the NBA schedule header carries no
+    // recordSummary/standingSummary and competitors carry no records, so
+    // the view builds with nulls rather than failing. ESPN-thin, not a
+    // mapping gap: there is no record field to map.
+    var fake = TeamFixtureState{
+        .teams_body = nba_thin_teams,
+        .schedule_body = nba_thin_schedule,
+        .board_body = team_fixture_board,
+        .fail_board = true,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const view = try fetchTeam(teamTestAdapter(&fake), arena_state.allocator(), core.leagues.find("nba").?, "BOS");
+    try std.testing.expect(view.team.record_summary == null);
+    try std.testing.expect(view.team.standing_summary == null);
+    try std.testing.expectEqual(@as(usize, 1), view.last.len);
+    try std.testing.expectEqualStrings("L 116-117", view.last[0].result);
+}
+
+const ncaaf_detail_summary =
+    \\{"header":{"competitions":[{"id":"401858432","date":"2026-09-05T16:30Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"2050","homeAway":"away","winner":false,"score":10,"team":{"id":"2050","displayName":"Ball State Cardinals","abbreviation":"BALL"}},{"id":"194","homeAway":"home","winner":true,"score":48,"team":{"id":"194","displayName":"Ohio State Buckeyes","abbreviation":"OSU"}}]}]},"scoringPlays":[{"text":"Jeremiah Smith 48 Yd pass from Julian Sayin (Connor Hawkins Kick)","awayScore":0,"homeScore":7,"period":{"number":1}},{"text":"Brody Boehm 54 Yd Field Goal","awayScore":3,"homeScore":21,"period":{"number":2}}],"leaders":[{"team":{"id":"194","abbreviation":"OSU"},"leaders":[{"name":"passingYards","displayName":"Passing Yards","leaders":[{"displayValue":"21/25, 320 YDS, 3 TD","athlete":{"displayName":"Julian Sayin","fullName":"Julian Sayin"}}]}]},{"team":{"id":"2050","abbreviation":"BALL"},"leaders":[{"name":"passingYards","displayName":"Passing Yards","leaders":[{"displayValue":"18/33, 89 YDS","athlete":{"displayName":"Keldric Luster","fullName":"Keldric Luster"}}]}]}],"boxscore":{"players":[{"team":{"id":"2050","abbreviation":"BALL"},"statistics":[{"keys":["completions/passingAttempts","passingYards"],"totals":["20/37","120"],"athletes":[{"athlete":{"id":"5075392","displayName":"Keldric Luster"},"stats":["18/33","89"]}]}]}]}}
+;
+
+const ncaaf_detail_board =
+    \\{"events":[{"id":"401858432","name":"Ball State Cardinals at Ohio State Buckeyes","date":"2026-09-05T16:30Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"401858432","date":"2026-09-05T16:30Z","competitors":[{"homeAway":"away","score":"10","winner":false,"team":{"id":"2050","displayName":"Ball State Cardinals","abbreviation":"BALL"}},{"homeAway":"home","score":"48","winner":true,"team":{"id":"194","displayName":"Ohio State Buckeyes","abbreviation":"OSU"}}]}]}]}
+;
+
+test "fetchDetail maps football scoringPlays and top-level leaders" {
+    var fake = DetailFake{ .summary_body = ncaaf_detail_summary, .board_body = ncaaf_detail_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("ncaaf").?, "401858432");
+    // scoringPlays (not `plays`): bare quarter numbers read Q1/Q2.
+    try std.testing.expectEqual(@as(usize, 2), detail.scoring_plays.len);
+    try std.testing.expectEqualStrings("Q1", detail.scoring_plays[0].period);
+    try std.testing.expectEqualStrings("Jeremiah Smith 48 Yd pass from Julian Sayin (Connor Hawkins Kick)", detail.scoring_plays[0].text);
+    try std.testing.expectEqualStrings("0", detail.scoring_plays[0].away_score);
+    try std.testing.expectEqualStrings("7", detail.scoring_plays[0].home_score);
+    try std.testing.expectEqualStrings("Q2", detail.scoring_plays[1].period);
+    // Top-level leaders win over the boxscore fallback (same wire shape).
+    try std.testing.expectEqual(@as(usize, 2), detail.leaders.len);
+    try std.testing.expectEqualStrings("Julian Sayin 21/25, 320 YDS, 3 TD", detail.leaders[0]);
+    try std.testing.expectEqualStrings("Keldric Luster 18/33, 89 YDS", detail.leaders[1]);
+}
+
+test "fetchDetail labels key-only boxscore totals without a bare total" {
+    const summary =
+        \\{"header":{"competitions":[{"id":"401858432","date":"2026-09-05T16:30Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"2050","homeAway":"away","winner":false,"score":10,"team":{"id":"2050","displayName":"Ball State Cardinals","abbreviation":"BALL"}},{"id":"194","homeAway":"home","winner":true,"score":48,"team":{"id":"194","displayName":"Ohio State Buckeyes","abbreviation":"OSU"}}]}]},"boxscore":{"players":[{"team":{"id":"2050","abbreviation":"BALL"},"statistics":[{"keys":["completions/passingAttempts","passingYards"],"totals":["20/37","120"],"athletes":[{"athlete":{"id":"5075392","displayName":"Keldric Luster"},"stats":["18/33","89"]}]}]}]}}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = ncaaf_detail_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("ncaaf").?, "401858432");
+    try std.testing.expectEqual(@as(usize, 2), detail.leaders.len);
+    try std.testing.expectEqualStrings("BALL Completions/passing attempts 20/37", detail.leaders[0]);
+    try std.testing.expectEqualStrings("Keldric Luster 18/33", detail.leaders[1]);
+}
+
+test "humanizeStatKey spaces camel humps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("Completions/passing attempts", try humanizeStatKey(arena, "completions/passingAttempts"));
+    try std.testing.expectEqualStrings("Passing yards", try humanizeStatKey(arena, "passingYards"));
+    try std.testing.expectEqualStrings("H-AB", try humanizeStatKey(arena, "H-AB"));
+}
+
+const ucl_detail_board =
+    \\{"events":[{"id":"784123","name":"Inter Milan at FC Barcelona","date":"2026-04-15T19:00Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"784123","date":"2026-04-15T19:00Z","competitors":[{"homeAway":"away","score":"2","winner":false,"team":{"id":"110","displayName":"Inter Milan","abbreviation":"INT"}},{"homeAway":"home","score":"3","winner":true,"team":{"id":"83","displayName":"FC Barcelona","abbreviation":"BAR"}}]}]}]}
+;
+
+test "fetchDetail labels bare-number soccer top leaders and drops zero attendance" {
+    // Live UCL audit: soccer top-level categories ship bare numbers
+    // ("5" under "Shots"), which used to render as "Dani Olmo 5",
+    // and ESPN reports 0 for unknown attendance ("Spotify Camp Nou
+    // (0)"). Both now read labeled / suppressed.
+    const summary =
+        \\{"header":{"competitions":[{"id":"784123","date":"2026-04-15T19:00Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"110","homeAway":"away","winner":false,"score":2,"team":{"id":"110","displayName":"Inter Milan","abbreviation":"INT"}},{"id":"83","homeAway":"home","winner":true,"score":3,"team":{"id":"83","displayName":"FC Barcelona","abbreviation":"BAR"}}]}]},"leaders":[{"team":{"id":"83","abbreviation":"BAR"},"leaders":[{"name":"shots","displayName":"Shots","leaders":[{"displayValue":5,"athlete":{"displayName":"Dani Olmo","fullName":"Dani Olmo"}}]},{"name":"passes","displayName":"Passes","leaders":[{"displayValue":108,"athlete":{"displayName":"Pau Cubarsí","fullName":"Pau Cubarsí"}}]}]}],"gameInfo":{"attendance":0,"venue":{"fullName":"Spotify Camp Nou"}}}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = ucl_detail_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("ucl").?, "784123");
+    try std.testing.expectEqual(@as(usize, 2), detail.leaders.len);
+    try std.testing.expectEqualStrings("Dani Olmo Shots 5", detail.leaders[0]);
+    try std.testing.expectEqualStrings("Pau Cubarsí Passes 108", detail.leaders[1]);
+    try std.testing.expectEqualStrings("Spotify Camp Nou", detail.venue.?);
+    try std.testing.expect(detail.attendance == null);
+}
+
+test "fetchDetail labels key-only soccer boxscore leaders with empty names" {
+    // Soccer boxscore groups may carry empty `names` with key-only
+    // columns; the totals label and bare athlete values must still read
+    // labeled via humanized keys, never bare numbers.
+    const summary =
+        \\{"header":{"competitions":[{"id":"784123","date":"2026-04-15T19:00Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"id":"110","homeAway":"away","winner":false,"score":2,"team":{"id":"110","displayName":"Inter Milan","abbreviation":"INT"}},{"id":"83","homeAway":"home","winner":true,"score":3,"team":{"id":"83","displayName":"FC Barcelona","abbreviation":"BAR"}}]}]},"boxscore":{"players":[{"team":{"id":"83","abbreviation":"BAR"},"statistics":[{"names":["",""],"keys":["goals","assists"],"totals":[3,2],"athletes":[{"athlete":{"id":"9001","displayName":"Dani Olmo","fullName":"Dani Olmo"},"stats":[2,1]}]}]}]},"gameInfo":{"attendance":50578,"venue":{"fullName":"Spotify Camp Nou"}}}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = ucl_detail_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("ucl").?, "784123");
+    try std.testing.expectEqual(@as(usize, 2), detail.leaders.len);
+    try std.testing.expectEqualStrings("BAR Goals 3", detail.leaders[0]);
+    try std.testing.expectEqualStrings("Dani Olmo Goals 2", detail.leaders[1]);
+    // Nonzero attendance still parses through.
+    try std.testing.expectEqual(@as(i64, 50578), detail.attendance.?);
+}
+
+test "fetchTeam renders TBD for timeValid-false kickoffs" {
+    // The reported ncaaf/OSU 09-26 vs ILL shape: ESPN carries a midnight
+    // placeholder with an explicit `timeValid: false`, which used to
+    // render as a literal 12:00 AM. The flag (never the clock) decides:
+    // a genuine midnight ET kickoff with a valid flag still formats.
+    const tbd_schedule =
+        \\{"team":{"id":"194","abbreviation":"OSU","displayName":"Ohio State Buckeyes"},"events":[
+        \\{"id":"tbd1","date":"2026-09-26T04:00Z","competitions":[{"id":"tbd1","date":"2026-09-26T04:00Z","timeValid":false,"status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"competitors":[{"homeAway":"home","team":{"id":"194","abbreviation":"OSU","displayName":"Ohio State Buckeyes"},"probables":[]},{"homeAway":"away","team":{"id":"21","abbreviation":"ILL","displayName":"Illinois Fighting Illini"},"probables":[]}]}]},
+        \\{"id":"real1","date":"2026-09-27T04:00Z","competitions":[{"id":"real1","date":"2026-09-27T04:00Z","timeValid":true,"status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"competitors":[{"homeAway":"away","team":{"id":"194","abbreviation":"OSU","displayName":"Ohio State Buckeyes"},"probables":[]},{"homeAway":"home","team":{"id":"99","abbreviation":"XYZ","displayName":"X Y Zed"},"probables":[]}]}]}
+        \\]}
+    ;
+    var fake = TeamFixtureState{
+        .teams_body = ncaaf_teams_two_osu,
+        .schedule_body = tbd_schedule,
+        .board_body = team_fixture_board,
+        .fail_board = true, // schedule-only; live join off.
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const view = try fetchTeam(teamTestAdapter(&fake), arena_state.allocator(), core.leagues.find("ncaaf").?, "OSU");
+    try std.testing.expectEqual(@as(usize, 2), view.next.len);
+    try std.testing.expectEqualStrings("vs ILL TBD", view.next[0].result);
+    try std.testing.expectEqualStrings("at XYZ 12:00 AM", view.next[1].result);
+}
+
+test "stripSeriesPrefix drops one echoed view prefix" {
+    try std.testing.expectEqualStrings("tied 1-1", stripSeriesPrefix("Series tied 1-1"));
+    try std.testing.expectEqualStrings("tied 1-1", stripSeriesPrefix("Series: tied 1-1"));
+    try std.testing.expectEqualStrings("tied 1-1", stripSeriesPrefix("series tied 1-1"));
+    try std.testing.expectEqualStrings("BOS wins series 4-2", stripSeriesPrefix("BOS wins series 4-2"));
+    try std.testing.expectEqualStrings("Series", stripSeriesPrefix("Series"));
+}
+
+test "playoff verbatim series renders without a doubled prefix" {
+    const summary =
+        \\{"header":{"competitions":[{"id":"g7","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final"}},"series":[{"summary":"Series tied 1-1","completed":false,"totalCompetitions":4,"events":[{"id":"g5"},{"id":"g6"},{"id":"g7"},{"id":"g8"}]}],"competitors":[{"id":"a","homeAway":"away","winner":true,"score":5,"team":{"id":"a","displayName":"Boston","abbreviation":"BOS"}},{"id":"h","homeAway":"home","winner":false,"score":1,"team":{"id":"h","displayName":"Someone","abbreviation":"SOM"}}]}]}}
+    ;
+    var fake = DetailFake{ .summary_body = summary, .board_body = series_board };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const detail = try detailAdapter(&fake).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "g7");
+    try std.testing.expectEqualStrings("tied 1-1 (game 3 of 4)", detail.series.?);
+    // Answered from the summary: no schedule derivation fetches.
+    try std.testing.expectEqual(@as(usize, 0), fake.sched_calls);
+}
+
+test "boxscoreLineups keeps starters in order with positions" {
+    const boxscore: SummaryBoxscore = .{
+        .players = &.{
+            .{
+                .team = .{ .abbreviation = "ATL" },
+                .statistics = &.{
+                    .{
+                        .names = &.{ "H-AB", "AB", "R", "AVG" },
+                        .keys = &.{ "hits-atBats", "atBats", "runs", "avg" },
+                        .totals = &.{ .{ .string = "10-35" }, .{ .string = "35" }, .{ .string = "5" }, .{ .string = "" } },
+                        .athletes = &.{
+                            .{
+                                .athlete = .{ .displayName = "Ronald Acuna Jr." },
+                                .stats = &.{ .{ .string = "2-3" }, .{ .string = "3" }, .{ .string = "1" }, .{ .string = ".255" } },
+                                .batOrder = 2,
+                                .starter = true,
+                                .position = .{ .abbreviation = "RF" },
+                            },
+                            .{
+                                .athlete = .{ .displayName = "Bench Bat" },
+                                .stats = &.{.{ .string = "1-1" }},
+                                .batOrder = null,
+                                .starter = false,
+                                .position = .{ .abbreviation = "PH" },
+                            },
+                        },
+                    },
+                    .{
+                        .names = &.{"IP"},
+                        .keys = &.{"inningsPitched"},
+                        .athletes = &.{},
+                    },
+                },
+            },
+        },
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var out: std.ArrayList(core.detail.LineupSide) = .empty;
+    try boxscoreLineups(arena_state.allocator(), boxscore, &out);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqualStrings("ATL", out.items[0].team);
+    try std.testing.expectEqualStrings("10-35", out.items[0].total);
+    try std.testing.expectEqual(@as(usize, 1), out.items[0].entries.len);
+    const leadoff = out.items[0].entries[0];
+    try std.testing.expectEqual(@as(i64, 2), leadoff.order);
+    try std.testing.expectEqualStrings("RF", leadoff.position);
+    try std.testing.expectEqualStrings("Ronald Acuna Jr.", leadoff.name);
+    try std.testing.expectEqualStrings("2-3", leadoff.hitting);
+    try std.testing.expectEqualStrings("1", leadoff.runs);
+    try std.testing.expectEqualStrings(".255", leadoff.average);
+}
+
+// ---- Human game aliases (additive; existing fns above are untouched) ----
+//
+// `/{league}/{YYYY-MM-DD}/{away}-{home}` (all leagues) and the football-only
+// `/{league}/{YYYY}/week{N}/{away}-{home}` redirect to the canonical
+// `/{league}/{id}` game page. No `/api/v1/` twins (JSON keeps ids).
+
+/// Week-alias board: the normalized week slate plus the raw response's
+/// `season.year` for the caller to verify against the URL season.
+pub const WeekBoard = struct {
+    board: core.domain.Scoreboard,
+    season_year: ?u16,
+};
+
+const WeekSeasonEnvelope = struct {
+    season: ?WeekSeasonBlock = null,
+};
+
+const WeekSeasonBlock = struct {
+    year: std.json.Value = .null,
+};
+
+/// Raw scoreboard envelope `season.year`. Tolerates integer and string
+/// years; null when absent or non-numeric (the caller 404s: a missing year
+/// can never confirm the URL season).
+fn parseSeasonYear(arena: std.mem.Allocator, body: []const u8) !?u16 {
+    const env = try std.json.parseFromSliceLeaky(WeekSeasonEnvelope, arena, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    const year_value = (env.season orelse return null).year;
+    return switch (year_value) {
+        .integer => |n| if (n >= 0 and n <= 9999) @intCast(n) else null,
+        .number_string, .string => |s| std.fmt.parseInt(u16, s, 10) catch null,
+        else => null,
+    };
+}
+
+/// Matchup lookup for the human game aliases: the Nth game whose two
+/// participants carry non-empty abbreviations matching `away`/`home`,
+/// case-insensitive (N = 1 selects the first — the historical
+/// `findGameByMatchup` behavior). Exact away/home order wins first, then
+/// the swapped order; board order wins within each pass, so N counts down
+/// the concatenated [exact..., swapped...] list — doubleheaders share the
+/// pair, and `/{league}/{date}/{away}-{home}-2` is the second listing.
+/// N of 0, or past the last same-pair game, misses (the caller 404s).
+/// Needs two-abbr duels: games without exactly two participants, or with
+/// an empty abbreviation (tennis-style athlete rows, and every bout, race
+/// field, and tournament field), never match — see `boardHasNonDuels`.
+pub fn findGameByMatchupN(board: core.domain.Scoreboard, away: []const u8, home: []const u8, n: u16) ?*const core.domain.Game {
+    if (n == 0) return null;
+    var seen: usize = 0;
+    for (board.games) |*game| {
+        if (!isDuel(game, away, home)) continue;
+        seen += 1;
+        if (seen == n) return game;
+    }
+    for (board.games) |*game| {
+        if (!isDuel(game, home, away)) continue;
+        seen += 1;
+        if (seen == n) return game;
+    }
+    return null;
+}
+
+/// First-wins matchup lookup (the bare `/{league}/{date}/{away}-{home}`
+/// form): N = 1 of `findGameByMatchupN`.
+pub fn findGameByMatchup(board: core.domain.Scoreboard, away: []const u8, home: []const u8) ?*const core.domain.Game {
+    return findGameByMatchupN(board, away, home, 1);
+}
+
+/// True when the board carries at least one event no abbr pair can ever
+/// match: anything but a two-participant game with both abbreviations set
+/// (fight cards, race sessions, tournament fields, athlete duels). The
+/// alias miss message uses this to tell a duel-only dead end apart from a
+/// typo'd pair on an all-duel day.
+pub fn boardHasNonDuels(board: core.domain.Scoreboard) bool {
+    for (board.games) |*game| {
+        if (game.participants.len != 2) return true;
+        if (game.participants[0].abbreviation.len == 0) return true;
+        if (game.participants[1].abbreviation.len == 0) return true;
+    }
+    return false;
+}
+
+/// 404 body for a human game alias that matched nothing. Plain
+/// "game not found" on all-duel days (likely a typo'd pair); when the
+/// board also carries cards, races, or tournaments — events without
+/// abbreviations, so no abbr pair can ever match them — the message says
+/// the aliases are duel-only and points at the day board for the event id.
+/// `browse` is the caller's board address (`/{slug}?date={day}` for the
+/// date form, `/{slug}?week={N}` for the week form).
+pub fn aliasMissMessage(arena: std.mem.Allocator, board: core.domain.Scoreboard, browse: []const u8) ![]u8 {
+    if (!boardHasNonDuels(board)) return arena.dupe(u8, "game not found");
+    return std.fmt.allocPrint(arena, "game not found; aliases match two team abbreviations only — cards, races, and tournaments have none, browse {s} for the event id", .{browse});
+}
+
+fn isDuel(game: *const core.domain.Game, first: []const u8, second: []const u8) bool {
+    if (game.participants.len != 2) return false;
+    const a = game.participants[0].abbreviation;
+    const b = game.participants[1].abbreviation;
+    if (a.len == 0 or b.len == 0) return false;
+    return std.ascii.eqlIgnoreCase(a, first) and std.ascii.eqlIgnoreCase(b, second);
+}
+
+fn matchupBoard() core.domain.Scoreboard {
+    return .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "1",
+                .name = "",
+                .starts_at = "2026-09-09T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "Minnesota Twins", .abbreviation = "MIN", .score = "2", .winner = false, .home_away = "away" },
+                    .{ .id = "h", .name = "Detroit Tigers", .abbreviation = "DET", .score = "5", .winner = true, .home_away = "home" },
+                },
+            },
+            .{
+                .id = "2",
+                .name = "",
+                .starts_at = "2026-09-09T19:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "c", .name = "Chicago Cubs", .abbreviation = "CHC", .score = "1", .winner = false, .home_away = "away" },
+                    .{ .id = "d", .name = "St. Louis Cardinals", .abbreviation = "STL", .score = "3", .winner = true, .home_away = "home" },
+                },
+            },
+        },
+    };
+}
+
+test "findGameByMatchup matches exact order, swapped, and case" {
+    const board = matchupBoard();
+    // Exact away/home order first.
+    try std.testing.expectEqualStrings("1", findGameByMatchup(board, "min", "det").?.id);
+    try std.testing.expectEqualStrings("2", findGameByMatchup(board, "chc", "stl").?.id);
+    // Swapped order still lands (second pass).
+    try std.testing.expectEqualStrings("1", findGameByMatchup(board, "det", "min").?.id);
+    // Case-insensitive throughout.
+    try std.testing.expectEqualStrings("1", findGameByMatchup(board, "MIN", "DET").?.id);
+    try std.testing.expectEqualStrings("1", findGameByMatchup(board, "Min", "Det").?.id);
+    try std.testing.expectEqualStrings("1", findGameByMatchup(board, "DET", "MIN").?.id);
+}
+
+test "findGameByMatchup misses unknown pairs and non-duels" {
+    const board = matchupBoard();
+    // Unknown abbrevs, cross-game pairs, and half pairs never match.
+    try std.testing.expect(findGameByMatchup(board, "nyy", "bos") == null);
+    try std.testing.expect(findGameByMatchup(board, "min", "stl") == null);
+    try std.testing.expect(findGameByMatchup(board, "min", "min") == null);
+    try std.testing.expect(findGameByMatchup(board, "", "det") == null);
+    // Fewer than two participants, more than two, or an empty abbreviation
+    // (tennis-style athlete rows) never match.
+    const thin: core.domain.Scoreboard = .{
+        .league = "f1",
+        .league_name = "F1",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "solo",
+                .name = "Race",
+                .starts_at = "2026-09-09T10:30Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "v", .name = "Max Verstappen", .abbreviation = "VER", .score = "#1", .winner = true },
+                },
+            },
+            .{
+                .id = "trio",
+                .name = "",
+                .starts_at = "2026-09-09T10:30Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "A Club", .abbreviation = "AAA", .score = "", .winner = false },
+                    .{ .id = "b", .name = "B Club", .abbreviation = "BBB", .score = "", .winner = false },
+                    .{ .id = "c", .name = "C Club", .abbreviation = "CCC", .score = "", .winner = false },
+                },
+            },
+            .{
+                .id = "blank",
+                .name = "",
+                .starts_at = "2026-09-09T10:30Z",
+                .state = "pre",
+                .status = "Scheduled",
+                .participants = &.{
+                    .{ .id = "a", .name = "Player One", .abbreviation = "", .score = "", .winner = false },
+                    .{ .id = "b", .name = "Player Two", .abbreviation = "", .score = "", .winner = false },
+                },
+            },
+        },
+    };
+    try std.testing.expect(findGameByMatchup(thin, "ver", "x") == null);
+    try std.testing.expect(findGameByMatchup(thin, "aaa", "bbb") == null);
+    try std.testing.expect(findGameByMatchup(thin, "", "") == null);
+    // Empty board never matches.
+    const empty: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{},
+    };
+    try std.testing.expect(findGameByMatchup(empty, "min", "det") == null);
+}
+
+test "findGameByMatchup first wins on doubleheaders" {
+    // A doubleheader shares the pair: the earliest board entry is the
+    // redirect, in exact and swapped order alike.
+    const board: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "first",
+                .name = "",
+                .starts_at = "2026-09-09T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "Minnesota Twins", .abbreviation = "MIN", .score = "2", .winner = false },
+                    .{ .id = "h", .name = "Detroit Tigers", .abbreviation = "DET", .score = "5", .winner = true },
+                },
+            },
+            .{
+                .id = "second",
+                .name = "",
+                .starts_at = "2026-09-09T20:00Z",
+                .state = "pre",
+                .status = "Scheduled",
+                .participants = &.{
+                    .{ .id = "a", .name = "Minnesota Twins", .abbreviation = "MIN", .score = "", .winner = false },
+                    .{ .id = "h", .name = "Detroit Tigers", .abbreviation = "DET", .score = "", .winner = false },
+                },
+            },
+        },
+    };
+    try std.testing.expectEqualStrings("first", findGameByMatchup(board, "min", "det").?.id);
+    try std.testing.expectEqualStrings("first", findGameByMatchup(board, "det", "min").?.id);
+}
+
+test "findGameByMatchupN disambiguates doubleheaders, out-of-range misses" {
+    const board: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "first",
+                .name = "",
+                .starts_at = "2026-09-09T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "Minnesota Twins", .abbreviation = "MIN", .score = "2", .winner = false },
+                    .{ .id = "h", .name = "Detroit Tigers", .abbreviation = "DET", .score = "5", .winner = true },
+                },
+            },
+            .{
+                .id = "second",
+                .name = "",
+                .starts_at = "2026-09-09T20:00Z",
+                .state = "pre",
+                .status = "Scheduled",
+                .participants = &.{
+                    .{ .id = "a", .name = "Minnesota Twins", .abbreviation = "MIN", .score = "", .winner = false },
+                    .{ .id = "h", .name = "Detroit Tigers", .abbreviation = "DET", .score = "", .winner = false },
+                },
+            },
+        },
+    };
+    // Absent suffix is 1 (the bare lookup delegates): first listing wins.
+    try std.testing.expectEqualStrings("first", findGameByMatchupN(board, "min", "det", 1).?.id);
+    try std.testing.expectEqualStrings("first", findGameByMatchup(board, "min", "det").?.id);
+    // -2 selects the second game; -3 on a 2-game day misses (caller 404s).
+    try std.testing.expectEqualStrings("second", findGameByMatchupN(board, "min", "det", 2).?.id);
+    try std.testing.expect(findGameByMatchupN(board, "min", "det", 3) == null);
+    // Swapped order rides the same numbering (exact pass first).
+    try std.testing.expectEqualStrings("first", findGameByMatchupN(board, "det", "min", 1).?.id);
+    try std.testing.expectEqualStrings("second", findGameByMatchupN(board, "det", "min", 2).?.id);
+    try std.testing.expect(findGameByMatchupN(board, "det", "min", 3) == null);
+    // N of 0 misses; unknown pairs miss at every N.
+    try std.testing.expect(findGameByMatchupN(board, "min", "det", 0) == null);
+    try std.testing.expect(findGameByMatchupN(board, "nyy", "bos", 1) == null);
+    try std.testing.expect(findGameByMatchupN(board, "nyy", "bos", 2) == null);
+}
+
+test "findGameByMatchupN counts exact before swapped" {
+    // Mixed listing order: the swapped-order game boards first, but the
+    // exact pass still wins N = 1, and N = 2 falls to the swapped pass.
+    const board: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "listed-first",
+                .name = "",
+                .starts_at = "2026-09-09T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "h", .name = "Detroit Tigers", .abbreviation = "DET", .score = "5", .winner = true },
+                    .{ .id = "a", .name = "Minnesota Twins", .abbreviation = "MIN", .score = "2", .winner = false },
+                },
+            },
+            .{
+                .id = "listed-second",
+                .name = "",
+                .starts_at = "2026-09-09T20:00Z",
+                .state = "pre",
+                .status = "Scheduled",
+                .participants = &.{
+                    .{ .id = "a", .name = "Minnesota Twins", .abbreviation = "MIN", .score = "", .winner = false },
+                    .{ .id = "h", .name = "Detroit Tigers", .abbreviation = "DET", .score = "", .winner = false },
+                },
+            },
+        },
+    };
+    try std.testing.expectEqualStrings("listed-second", findGameByMatchupN(board, "min", "det", 1).?.id);
+    try std.testing.expectEqualStrings("listed-first", findGameByMatchupN(board, "min", "det", 2).?.id);
+    try std.testing.expect(findGameByMatchupN(board, "min", "det", 3) == null);
+}
+
+test "boardHasNonDuels separates cards and fields from duel days" {
+    // All-duel day: every game is two abbr'd participants.
+    try std.testing.expect(!boardHasNonDuels(matchupBoard()));
+    // Empty board is all-duel (plain miss, no hint).
+    const empty: core.domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{},
+    };
+    try std.testing.expect(!boardHasNonDuels(empty));
+    // Fight card: one 2-athlete bout with empty abbreviations.
+    const card: core.domain.Scoreboard = .{
+        .league = "ufc",
+        .league_name = "UFC",
+        .date = "2026-09-05",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "401913130",
+                .name = "UFC Fight Night: Hooker vs. Parnasse",
+                .starts_at = "2026-09-05T22:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "Sofia Montenegro", .abbreviation = "", .score = "", .winner = true },
+                    .{ .id = "b", .name = "Delphine Benouaich", .abbreviation = "", .score = "", .winner = false },
+                },
+            },
+        },
+    };
+    try std.testing.expect(boardHasNonDuels(card));
+    try std.testing.expect(findGameByMatchupN(card, "sof", "del", 1) == null);
+    // Race field: twenty athletes, no abbreviations.
+    const field: core.domain.Scoreboard = .{
+        .league = "f1",
+        .league_name = "F1",
+        .date = "2025-09-07",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "401737814",
+                .name = "Pirelli Italian Grand Prix",
+                .starts_at = "2025-09-07T13:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "Max Verstappen", .abbreviation = "", .score = "#1", .winner = true },
+                    .{ .id = "b", .name = "Lando Norris", .abbreviation = "", .score = "#2", .winner = false },
+                    .{ .id = "c", .name = "Oscar Piastri", .abbreviation = "", .score = "#3", .winner = false },
+                },
+            },
+        },
+    };
+    try std.testing.expect(boardHasNonDuels(field));
+    try std.testing.expect(findGameByMatchupN(field, "ver", "nor", 1) == null);
+}
+
+test "aliasMissMessage hints the board only past duels" {
+    const arena = std.testing.allocator;
+    // All-duel day: the historical plain miss, unchanged.
+    const plain = try aliasMissMessage(arena, matchupBoard(), "/mlb?date=2026-09-09");
+    defer arena.free(plain);
+    try std.testing.expectEqualStrings("game not found", plain);
+    // Fight-card day: duel-only note plus the browse address.
+    const card: core.domain.Scoreboard = .{
+        .league = "ufc",
+        .league_name = "UFC",
+        .date = "2026-09-05",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "401913130",
+                .name = "UFC Fight Night: Hooker vs. Parnasse",
+                .starts_at = "2026-09-05T22:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "Sofia Montenegro", .abbreviation = "", .score = "", .winner = true },
+                    .{ .id = "b", .name = "Delphine Benouaich", .abbreviation = "", .score = "", .winner = false },
+                },
+            },
+        },
+    };
+    const hinted = try aliasMissMessage(arena, card, "/ufc?date=2026-09-05");
+    defer arena.free(hinted);
+    try std.testing.expect(std.mem.indexOf(u8, hinted, "game not found") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hinted, "two team abbreviations") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hinted, "/ufc?date=2026-09-05") != null);
+}
+
+const week_alias_fixture =
+    \\{"season":{"year":2026},"events":[{"id":"401","name":"NE at SEA","date":"2026-09-07T17:00Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"competitors":[{"homeAway":"away","score":"20","winner":true,"team":{"id":"a","displayName":"Patriots","abbreviation":"NE"}},{"homeAway":"home","score":"17","winner":false,"team":{"id":"h","displayName":"Seahawks","abbreviation":"SEA"}}]}]}]}
+;
+
+fn weekAliasAdapter(fake: *FakeTransportState, io: std.Io) EspnAdapter {
+    return .{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .base_url = "https://example.test/base",
+        .transport = fake.asTransport(),
+        .clock = fakeClock,
+    };
+}
+
+test "fetchWeek null day omits dates, non-null preserves behavior" {
+    var fake = FakeTransportState{ .body = "{\"events\":[]}" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const adapter = weekAliasAdapter(&fake, threaded.io());
+    const nfl = core.leagues.find("nfl").?;
+    _ = try adapter.fetchWeek(arena, nfl, null, 1);
+    try std.testing.expectEqualStrings(
+        "https://example.test/base/sports/football/nfl/scoreboard?week=1",
+        fake.seen_url.?,
+    );
+    _ = try adapter.fetchWeek(arena, nfl, "2026-09-06", 2);
+    try std.testing.expectEqualStrings(
+        "https://example.test/base/sports/football/nfl/scoreboard?dates=20260906&week=2",
+        fake.seen_url.?,
+    );
+}
+
+test "fetchWeekBoard reports the week slate with its season year" {
+    var fake = FakeTransportState{ .body = week_alias_fixture };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const adapter = weekAliasAdapter(&fake, threaded.io());
+    const result = try adapter.fetchWeekBoard(arena, core.leagues.find("nfl").?, "2026", 1);
+    // No dates param: ESPN resolves the week alone.
+    try std.testing.expectEqualStrings(
+        "https://example.test/base/sports/football/nfl/scoreboard?week=1",
+        fake.seen_url.?,
+    );
+    try std.testing.expect(result.season_year.? == 2026);
+    // Normalization day is the season placeholder (only the id is used).
+    try std.testing.expectEqualStrings("2026-01-01", result.board.date);
+    try std.testing.expectEqualStrings("401", findGameByMatchup(result.board, "ne", "sea").?.id);
+    try std.testing.expectEqualStrings("401", findGameByMatchup(result.board, "sea", "ne").?.id);
+    try std.testing.expect(findGameByMatchup(result.board, "kc", "buf") == null);
+}
+
+test "season year tolerates string years and absence" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect((try parseSeasonYear(arena, "{\"season\":{\"year\":2026}}")).? == 2026);
+    try std.testing.expect((try parseSeasonYear(arena, "{\"season\":{\"year\":\"2026\"}}")).? == 2026);
+    try std.testing.expect((try parseSeasonYear(arena, "{\"events\":[]}")) == null);
+    try std.testing.expect((try parseSeasonYear(arena, "{\"season\":{}}")) == null);
+    try std.testing.expect((try parseSeasonYear(arena, "{\"season\":{\"year\":null}}")) == null);
+    try std.testing.expect((try parseSeasonYear(arena, "{\"season\":{\"year\":\"soon\"}}")) == null);
 }

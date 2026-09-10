@@ -12,6 +12,9 @@ pub const ScoreboardRoute = struct {
     color: ?bool,
     width: ?u16,
     height: ?u16,
+    /// Team-mark art kill-switch: `?art=off` strips every braille logo
+    /// (tofu terminals); anything else (including absent) keeps art on.
+    art: bool = true,
     quiet: bool = false,
     oneline: bool = false,
     stream: bool = false,
@@ -23,6 +26,9 @@ pub const GameRoute = struct {
     color: ?bool,
     width: ?u16,
     height: ?u16,
+    /// Accepted for uniformity; the detail view renders no team marks,
+    /// so this changes nothing (see ScoreboardRoute.art).
+    art: bool = true,
     quiet: bool = false,
     oneline: bool = false,
 };
@@ -33,8 +39,54 @@ pub const TeamRoute = struct {
     color: ?bool,
     width: ?u16,
     height: ?u16,
+    /// Team-mark art kill-switch (see ScoreboardRoute.art): strips the
+    /// logo block above the header in text and HTML.
+    art: bool = true,
     quiet: bool = false,
     oneline: bool = false,
+};
+
+/// Human shortcut: `/{league}/{abbr}/today` jumps to the team's game
+/// today (or falls back to its team page when none). The game id stays
+/// canonical — this redirects, never renders — so bookmarks and the JSON
+/// API keep one address per game. `api` preserves the address family on
+/// redirect (`/api/v1/` twins stay API addresses). Display flags are
+/// meaningless on a redirect and stay unset.
+pub const TodayRoute = struct {
+    league: []const u8,
+    abbr: []const u8,
+    api: bool,
+};
+
+/// Human game alias, date form: `/{league}/{YYYY-MM-DD}/{away}-{home}`
+/// (lowercase abbrevs, e.g. `/mlb/2026-09-09/min-det`; the relative tokens
+/// `today|tomorrow|yesterday` ride too). Redirects to the canonical
+/// `/{league}/{id}` — never renders, no `/api/v1/` twin (JSON keeps ids).
+/// A doubleheader (same pair twice one day) takes an optional `-N` suffix
+/// (`/{league}/{date}/{away}-{home}-2`): 1-based among same-pair games in
+/// board order, 1 = first; absent is 1 (current behavior). Out-of-range N
+/// misses at lookup (404); malformed suffixes stay not_found here.
+pub const DateAliasRoute = struct {
+    league: []const u8,
+    date: []const u8,
+    away: []const u8,
+    home: []const u8,
+    /// Doubleheader game number, 1-based (null = absent = first).
+    n: ?u16 = null,
+};
+
+/// Human game alias, week form (football only — the serve layer gates on
+/// the league sport): `/{league}/{YYYY}/week{N}/{away}-{home}`, e.g.
+/// `/nfl/2026/week1/ne-sea`. Redirects like the date form, no twin.
+/// Same optional `-N` doubleheader suffix as the date form.
+pub const WeekAliasRoute = struct {
+    league: []const u8,
+    season: []const u8,
+    week: u16,
+    away: []const u8,
+    home: []const u8,
+    /// Doubleheader game number, 1-based (null = absent = first).
+    n: ?u16 = null,
 };
 
 /// Standings tab (`/{league}/standings`, plaintextsports parity with the
@@ -45,11 +97,24 @@ pub const StandingsRoute = struct {
     color: ?bool,
     width: ?u16,
     height: ?u16,
+    /// Accepted for uniformity; the standings table renders no team
+    /// marks, so this changes nothing (see ScoreboardRoute.art).
+    art: bool = true,
     quiet: bool = false,
     oneline: bool = false,
 };
 
+/// Team-list tab (`/{league}/teams`, plaintextsports parity with the
+/// Schedule/Standings/Teams tabs): every member team's id/abbrev/name in
+/// provider order. No date or week: membership is current-only. JSON-only
+/// (the team picker is a JSON-client affordance; there is no text table),
+/// so display flags are accepted for uniformity and ignored on dispatch.
+pub const TeamsRoute = struct {
+    league: []const u8,
+};
+
 pub const HomeRoute = struct {
+    date: ?[]const u8,
     color: ?bool,
     quiet: bool = false,
     oneline: bool = false,
@@ -68,6 +133,9 @@ pub const AllRoute = struct {
     color: ?bool,
     width: ?u16,
     height: ?u16,
+    /// Team-mark art kill-switch (see ScoreboardRoute.art): the digest
+    /// concatenates scoreboard sections, so its marks strip the same way.
+    art: bool = true,
     quiet: bool = false,
     oneline: bool = false,
 };
@@ -79,10 +147,16 @@ pub const Route = union(enum) {
     scoreboard: ScoreboardRoute,
     game: GameRoute,
     team: TeamRoute,
+    teams: TeamsRoute,
+    today: TodayRoute,
+    date_alias: DateAliasRoute,
+    week_alias: WeekAliasRoute,
     standings: StandingsRoute,
     help: HelpRoute,
     openapi,
     docs,
+    llms,
+    favicon,
     health,
     not_found,
     bad_date,
@@ -90,19 +164,34 @@ pub const Route = union(enum) {
 
 pub fn parse(target: []const u8) Route {
     const query_at = std.mem.indexOfScalar(u8, target, '?');
-    const path = target[0 .. query_at orelse target.len];
+    var path = target[0 .. query_at orelse target.len];
+    // Friendlier routing: strip ONE trailing slash pre-parse so `/mlb/`,
+    // `/all/`, `/healthz/`, and `/api/v1/leagues/` (plus every other
+    // slash-terminated address) parse like their bare twins. Root `/`
+    // stays (it is the home route), and `//` stays not_found (only one
+    // slash strips, leaving `/`, whose empty league misses below).
+    if (path.len > 1 and path[path.len - 1] == '/' and !std.mem.eql(u8, path, "//")) {
+        path = path[0 .. path.len - 1];
+    }
     const query = if (query_at) |at| target[at + 1 ..] else "";
     const display = parseDisplay(query);
 
-    if (std.mem.eql(u8, path, "/") or path.len == 0) return .{ .home = .{
-        .color = display.color,
-        .quiet = display.quiet,
-        .oneline = display.oneline,
-    } };
+    if (std.mem.eql(u8, path, "/") or path.len == 0) {
+        const day = queryValue(query, "date");
+        if (day) |value| if (!dates.validate(value) and !dates.isRelativeToken(value)) return .bad_date;
+        return .{ .home = .{
+            .date = day,
+            .color = display.color,
+            .quiet = display.quiet,
+            .oneline = display.oneline,
+        } };
+    }
     if (std.mem.eql(u8, path, "/healthz")) return .health;
     if (std.mem.eql(u8, path, "/openapi.json")) return .openapi;
     if (std.mem.eql(u8, path, "/docs")) return .docs;
-    if (std.mem.eql(u8, path, "/api/v1/leagues")) return .leagues;
+    if (std.mem.eql(u8, path, "/favicon.svg")) return .favicon;
+    if (std.mem.eql(u8, path, "/llms.txt")) return .llms;
+    if (std.mem.eql(u8, path, "/api/v1/leagues") or std.mem.eql(u8, path, "/api/v1")) return .leagues;
 
     // Help page (wttr.in `:help` style): global `/:help`, `/help` plus the
     // `/api/v1/` twins. Per-league `/{league}/:help` and `/{league}/help`
@@ -125,13 +214,65 @@ pub fn parse(target: []const u8) Route {
     else
         return .not_found;
     if (slug.len == 0) return .not_found;
-    // Two-segment addresses: /{league}/{id} (all digits) is a game view,
-    // /{league}/{abbr} is a team view. Deeper paths are not routes.
+    // Human shortcut: /{league}/{abbr}/today redirects to the team's game
+    // today (team page fallback when none). Caught before the game/team
+    // split, which only sees two segments; anything deeper or different
+    // stays not_found.
     if (std.mem.indexOfScalar(u8, slug, '/')) |slash| {
         const league = slug[0..slash];
         const segment = slug[slash + 1 ..];
-        if (league.len == 0 or segment.len == 0 or
-            std.mem.indexOfScalar(u8, segment, '/') != null) return .not_found;
+        if (league.len == 0 or segment.len == 0) return .not_found;
+        // Three-segment human shortcut (see TodayRoute): anything deeper
+        // or different stays not_found.
+        if (std.mem.indexOfScalar(u8, segment, '/')) |slash2| {
+            const seg2 = segment[0..slash2];
+            const seg3 = segment[slash2 + 1 ..];
+            const api = std.mem.startsWith(u8, path, api_prefix);
+            if (seg2.len > 0 and std.mem.eql(u8, seg3, "today") and
+                !isHelpSegment(seg2) and !isStandingsSegment(seg2) and !isTeamsSegment(seg2))
+            {
+                return .{ .today = .{
+                    .league = league,
+                    .abbr = seg2,
+                    .api = api,
+                } };
+            }
+            // Human game aliases (human URLs only — no /api/v1/ twins,
+            // JSON keeps ids): date form `/{league}/{date}/{away}-{home}[-N]`
+            // and football week form `/{league}/{YYYY}/week{N}/{matchup}[-N]`.
+            // Anything else stays not_found.
+            if (!api) {
+                if (isAliasDate(seg2)) {
+                    if (parseMatchup(seg3)) |matchup| {
+                        return .{ .date_alias = .{
+                            .league = league,
+                            .date = seg2,
+                            .away = matchup.away,
+                            .home = matchup.home,
+                            .n = matchup.n,
+                        } };
+                    }
+                } else if (isSeason(seg2)) {
+                    if (std.mem.indexOfScalar(u8, seg3, '/')) |slash3| {
+                        const week_seg = seg3[0..slash3];
+                        const duel = seg3[slash3 + 1 ..];
+                        if (parseWeekSegment(week_seg)) |week| {
+                            if (parseMatchup(duel)) |matchup| {
+                                return .{ .week_alias = .{
+                                    .league = league,
+                                    .season = seg2,
+                                    .week = week,
+                                    .away = matchup.away,
+                                    .home = matchup.home,
+                                    .n = matchup.n,
+                                } };
+                            }
+                        }
+                    }
+                }
+            }
+            return .not_found;
+        }
         if (isHelpSegment(segment)) return .{ .help = .{
             .color = display.color,
             .quiet = display.quiet,
@@ -145,13 +286,21 @@ pub fn parse(target: []const u8) Route {
             .color = display.color,
             .width = queryUint(queryValue(query, "width")),
             .height = queryUint(queryValue(query, "height")),
+            .art = parseArt(queryValue(query, "art")),
             .quiet = display.quiet,
             .oneline = display.oneline,
+        } };
+        // Team-list tab: caught before the game/team split so the literal
+        // never falls into the team view (no team is abbreviated "teams",
+        // and game ids are digits-only, so the match is exact).
+        if (isTeamsSegment(segment)) return .{ .teams = .{
+            .league = league,
         } };
         const sized = .{
             .color = display.color,
             .width = queryUint(queryValue(query, "width")),
             .height = queryUint(queryValue(query, "height")),
+            .art = parseArt(queryValue(query, "art")),
             .quiet = display.quiet,
             .oneline = display.oneline,
         };
@@ -161,6 +310,7 @@ pub fn parse(target: []const u8) Route {
             .color = sized.color,
             .width = sized.width,
             .height = sized.height,
+            .art = sized.art,
             .quiet = sized.quiet,
             .oneline = sized.oneline,
         } };
@@ -170,18 +320,20 @@ pub fn parse(target: []const u8) Route {
             .color = sized.color,
             .width = sized.width,
             .height = sized.height,
+            .art = sized.art,
             .quiet = sized.quiet,
             .oneline = sized.oneline,
         } };
     }
 
     const day = queryValue(query, "date");
-    if (day) |value| if (!dates.validate(value)) return .bad_date;
+    if (day) |value| if (!dates.validate(value) and !dates.isRelativeToken(value)) return .bad_date;
     if (std.mem.eql(u8, slug, "all")) return .{ .all = .{
         .date = day,
         .color = display.color,
         .width = queryUint(queryValue(query, "width")),
         .height = queryUint(queryValue(query, "height")),
+        .art = parseArt(queryValue(query, "art")),
         .quiet = display.quiet,
         .oneline = display.oneline,
     } };
@@ -192,6 +344,7 @@ pub fn parse(target: []const u8) Route {
         .color = display.color,
         .width = queryUint(queryValue(query, "width")),
         .height = queryUint(queryValue(query, "height")),
+        .art = parseArt(queryValue(query, "art")),
         .quiet = display.quiet,
         .oneline = display.oneline,
         .stream = wantsStream(target, ""),
@@ -204,15 +357,82 @@ fn isAllDigits(s: []const u8) bool {
     return true;
 }
 
+/// Date-ish second segment of the date alias: strict YYYY-MM-DD or one of
+/// the relative tokens the scoreboard honors (lowercase-exact, like ?date=).
+fn isAliasDate(s: []const u8) bool {
+    return dates.validate(s) or dates.isRelativeToken(s);
+}
+
+/// Four-digit season for the week alias (`/{league}/{YYYY}/week{N}/...`).
+fn isSeason(s: []const u8) bool {
+    if (s.len != 4) return false;
+    for (s) |c| if (c < '0' or c > '9') return false;
+    return true;
+}
+
+/// `week{N}` selector, N = 1-99 (prefix case-insensitive, like standings).
+fn parseWeekSegment(s: []const u8) ?u16 {
+    if (s.len < 5 or s.len > 6) return null;
+    if (!std.ascii.eqlIgnoreCase(s[0..4], "week")) return null;
+    var n: u16 = 0;
+    for (s[4..]) |c| {
+        if (c < '0' or c > '9') return null;
+        n = n * 10 + (c - '0');
+    }
+    if (n < 1 or n > 99) return null;
+    return n;
+}
+
+/// `{away}-{home}` duel, plus the optional doubleheader suffix
+/// `{away}-{home}-{N}` (N = 1-99, strict positive like week/width/height).
+/// Abbrevs are dashless 1-8 ASCII alnum, so the split is unambiguous: two
+/// parts is the plain duel, three parts with an all-digit tail is the Nth
+/// same-pair game. Anything else (no dash, empty side, long/non-alnum
+/// side, bad N like `-0`/`-100`/`-x`, four parts) stays not_found.
+fn parseMatchup(s: []const u8) ?struct { away: []const u8, home: []const u8, n: ?u16 } {
+    const dash = std.mem.indexOfScalar(u8, s, '-') orelse return null;
+    const away = s[0..dash];
+    const rest = s[dash + 1 ..];
+    if (std.mem.indexOfScalar(u8, rest, '-')) |dash2| {
+        const home = rest[0..dash2];
+        const tail = rest[dash2 + 1 ..];
+        if (std.mem.indexOfScalar(u8, tail, '-') != null) return null;
+        if (!isAliasAbbr(away) or !isAliasAbbr(home)) return null;
+        const n = parseGameNumber(tail) orelse return null;
+        return .{ .away = away, .home = home, .n = n };
+    }
+    if (!isAliasAbbr(away) or !isAliasAbbr(rest)) return null;
+    return .{ .away = away, .home = rest, .n = null };
+}
+
+/// Doubleheader game number: all digits, fits u16, 1-99 (week parity).
+/// Anything else is not a suffix (the matchup stays not_found).
+fn parseGameNumber(s: []const u8) ?u16 {
+    if (s.len == 0 or s.len > 2) return null;
+    var n: u16 = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        n = n * 10 + (c - '0');
+    }
+    if (n < 1 or n > 99) return null;
+    return n;
+}
+
+fn isAliasAbbr(s: []const u8) bool {
+    if (s.len == 0 or s.len > 8) return false;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c)) return false;
+    return true;
+}
+
 /// Global help addresses: `/:help`, `/help`, and the `/api/v1/` twins.
 /// A bare `help` team abbrev (`/mlb/help`) is NOT matched here — it arrives
 /// as slug `mlb/help` and is caught by `isHelpSegment` in the two-segment
 /// branch, so help never falls into the team view.
 fn isHelpPath(path: []const u8) bool {
-    return std.mem.eql(u8, path, "/:help") or
-        std.mem.eql(u8, path, "/help") or
-        std.mem.eql(u8, path, "/api/v1/:help") or
-        std.mem.eql(u8, path, "/api/v1/help");
+    return std.ascii.eqlIgnoreCase(path, "/:help") or
+        std.ascii.eqlIgnoreCase(path, "/help") or
+        std.ascii.eqlIgnoreCase(path, "/api/v1/:help") or
+        std.ascii.eqlIgnoreCase(path, "/api/v1/help");
 }
 
 /// Second segment of `/{league}/standings` (and the `/api/v1/` twin).
@@ -220,9 +440,15 @@ fn isStandingsSegment(segment: []const u8) bool {
     return std.ascii.eqlIgnoreCase(segment, "standings");
 }
 
+/// Second segment of `/{league}/teams` (and the `/api/v1/` twin).
+fn isTeamsSegment(segment: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(segment, "teams");
+}
+
 /// Second segment of `/{league}/:help` or `/{league}/help`.
+/// Case-insensitive like standings/teams (team abbrevs match that way).
 fn isHelpSegment(segment: []const u8) bool {
-    return std.mem.eql(u8, segment, ":help") or std.mem.eql(u8, segment, "help");
+    return std.ascii.eqlIgnoreCase(segment, ":help") or std.ascii.eqlIgnoreCase(segment, "help");
 }
 
 /// Response format for a request. The address decides first: `/api/v1/`
@@ -245,7 +471,10 @@ pub fn formatFor(target: []const u8, accept: []const u8) Format {
 pub fn isJsonTarget(target: []const u8) bool {
     const query_at = std.mem.indexOfScalar(u8, target, '?');
     const path = target[0 .. query_at orelse target.len];
-    return std.mem.startsWith(u8, path, "/api/v1/");
+    // The bare `/api/v1` root lists leagues (see parse), so it is JSON
+    // like every other `/api/v1/` address; longer lookalikes (`/api/v10`)
+    // only match via the trailing-slash prefix, never bare.
+    return std.mem.startsWith(u8, path, "/api/v1/") or std.mem.eql(u8, path, "/api/v1");
 }
 
 /// True when a game-detail request renders the one-line fallback instead of
@@ -281,6 +510,15 @@ fn queryValue(query: []const u8, wanted: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, field[0..equals], wanted)) return field[equals + 1 ..];
     }
     return null;
+}
+
+/// Team-mark art kill-switch: `?art=off` (case-insensitive) strips every
+/// braille logo for tofu terminals; anything else (including absent)
+/// keeps art on. Layout is untouched: renderers skip the art rows
+/// entirely, so no holes or dangling blank rows remain.
+fn parseArt(value: ?[]const u8) bool {
+    const v = value orelse return true;
+    return !std.ascii.eqlIgnoreCase(v, "off");
 }
 
 fn parseColor(value: ?[]const u8) ?bool {
@@ -400,6 +638,8 @@ test "short routes parse and API targets are JSON" {
     try std.testing.expect(isJsonTarget("/api/v1/leagues"));
     try std.testing.expect(!isJsonTarget("/"));
     try std.testing.expect(parse("/docs") == .docs);
+    try std.testing.expect(parse("/favicon.svg") == .favicon);
+    try std.testing.expect(parse("/favicon.svg?v=2") == .favicon);
     try std.testing.expect(!isJsonTarget("/docs"));
 }
 
@@ -462,16 +702,77 @@ test "all route parses date and display flags, never a league" {
     const sized = parse("/all?width=80&height=3").all;
     try std.testing.expect(sized.width.? == 80);
     try std.testing.expect(sized.height.? == 3);
-    try std.testing.expect(parse("/all?date=tomorrow") == .bad_date);
-    try std.testing.expect(parse("/api/v1/all?date=tomorrow") == .bad_date);
+    try std.testing.expect(parse("/all?date=Tomorrow") == .bad_date);
+    try std.testing.expect(parse("/api/v1/all?date=Tomorrow") == .bad_date);
     // A league literally named "all" is unreachable; the digest owns /all.
     try std.testing.expect(parse("/all") != .scoreboard);
 }
 
 test "bad dates and unknown shapes still route" {
-    try std.testing.expect(parse("/mlb?date=tomorrow") == .bad_date);
+    try std.testing.expect(parse("/mlb?date=2026-13-40") == .bad_date);
     try std.testing.expect(parse("/mlb/a/b") == .not_found);
-    try std.testing.expect(parse("/api/v1/mlb?date=tomorrow") == .bad_date);
+    try std.testing.expect(parse("/api/v1/mlb?date=2026-13-40") == .bad_date);
+    // Relative tokens are lowercase-exact; any other casing stays strict.
+    try std.testing.expect(parse("/mlb?date=Tomorrow") == .bad_date);
+    try std.testing.expect(parse("/mlb?date=TODAY") == .bad_date);
+    try std.testing.expect(parse("/mlb?date= tomorrow") == .bad_date);
+}
+
+test "relative date tokens parse on scoreboard and all routes" {
+    // Raw tokens ride through verbatim; the serve path resolves them via
+    // core.date.resolveDate(arena, raw, request_day).
+    for ([_]struct { path: []const u8, want: []const u8 }{
+        .{ .path = "/mlb?date=today", .want = "today" },
+        .{ .path = "/mlb?date=tomorrow", .want = "tomorrow" },
+        .{ .path = "/mlb?date=yesterday", .want = "yesterday" },
+    }) |case| {
+        const route = parse(case.path);
+        try std.testing.expect(route == .scoreboard);
+        try std.testing.expectEqualStrings(case.want, route.scoreboard.date.?);
+    }
+    for ([_]struct { path: []const u8, want: []const u8 }{
+        .{ .path = "/all?date=today", .want = "today" },
+        .{ .path = "/all?date=tomorrow", .want = "tomorrow" },
+        .{ .path = "/all?date=yesterday", .want = "yesterday" },
+    }) |case| {
+        const route = parse(case.path);
+        try std.testing.expect(route == .all);
+        try std.testing.expectEqualStrings(case.want, route.all.date.?);
+    }
+    // /api/v1/ twins parse the same tokens (JSON by address).
+    const api_board = parse("/api/v1/mlb?date=tomorrow");
+    try std.testing.expect(api_board == .scoreboard);
+    try std.testing.expectEqualStrings("tomorrow", api_board.scoreboard.date.?);
+    try std.testing.expect(isJsonTarget("/api/v1/mlb?date=tomorrow"));
+    const api_all = parse("/api/v1/all?date=yesterday");
+    try std.testing.expect(api_all == .all);
+    try std.testing.expectEqualStrings("yesterday", api_all.all.date.?);
+    // Tokens compose with display params.
+    const composed = parse("/mlb?date=today&width=80").scoreboard;
+    try std.testing.expectEqualStrings("today", composed.date.?);
+    try std.testing.expect(composed.width.? == 80);
+}
+
+test "home honors an optional date like scoreboard and all" {
+    // Dateless home is unchanged: today by serve-time default.
+    try std.testing.expect(parse("/").home.date == null);
+    try std.testing.expect(parse("/").home.color == null);
+    // Strict dates and relative tokens ride through verbatim; the serve
+    // path resolves them via tz.resolveDay like every other dated route.
+    try std.testing.expectEqualStrings("2026-09-01", parse("/?date=2026-09-01").home.date.?);
+    try std.testing.expectEqualStrings("today", parse("/?date=today").home.date.?);
+    try std.testing.expectEqualStrings("tomorrow", parse("/?date=tomorrow").home.date.?);
+    try std.testing.expectEqualStrings("yesterday", parse("/?date=yesterday").home.date.?);
+    // Junk dates miss the same way they do on scoreboard and all.
+    try std.testing.expect(parse("/?date=2026-13-40") == .bad_date);
+    try std.testing.expect(parse("/?date=Tomorrow") == .bad_date);
+    try std.testing.expect(parse("/?date=TODAY") == .bad_date);
+    // Date composes with the display flags.
+    const composed = parse("/?date=2026-09-01&q&0").home;
+    try std.testing.expectEqualStrings("2026-09-01", composed.date.?);
+    try std.testing.expect(composed.quiet);
+    try std.testing.expect(composed.oneline);
+    try std.testing.expect(parse("/?date=2026-09-01&color=0").home.color.? == false);
 }
 
 test "single-letter aliases combine and separate" {
@@ -535,8 +836,141 @@ test "second segment splits game ids from team abbrevs" {
     const api_team = parse("/api/v1/nfl/kc?width=90").team;
     try std.testing.expectEqualStrings("kc", api_team.abbr);
     try std.testing.expect(api_team.width.? == 90);
-    try std.testing.expect(parse("/mlb/") == .not_found);
+    // One trailing slash strips pre-parse, so `/mlb/` is the scoreboard.
+    try std.testing.expectEqualStrings("mlb", parse("/mlb/").scoreboard.league);
     try std.testing.expect(parse("//phi") == .not_found);
+}
+
+test "today shortcut parses team scope with address family" {
+    const short = parse("/mlb/PHI/today").today;
+    try std.testing.expectEqualStrings("mlb", short.league);
+    try std.testing.expectEqualStrings("PHI", short.abbr);
+    try std.testing.expect(!short.api);
+    const api = parse("/api/v1/mlb/PHI/today").today;
+    try std.testing.expect(api.api);
+    try std.testing.expectEqualStrings("PHI", api.abbr);
+    // Deeper paths, wrong tails, and reserved words stay not_found.
+    try std.testing.expect(parse("/mlb/PHI/today/x") == .not_found);
+    try std.testing.expect(parse("/mlb/PHI/yesterday") == .not_found);
+    // One trailing slash strips pre-parse, so `/mlb/PHI/` is the team view.
+    try std.testing.expectEqualStrings("PHI", parse("/mlb/PHI/").team.abbr);
+    try std.testing.expect(parse("/mlb//today") == .not_found);
+    try std.testing.expect(parse("/mlb/help/today") == .not_found);
+    try std.testing.expect(parse("/mlb/standings/today") == .not_found);
+    // Query strings ride along ignored (redirects carry no query).
+    try std.testing.expectEqualStrings("PHI", parse("/mlb/PHI/today?color=0").today.abbr);
+}
+
+test "date alias parses date and matchup, human only" {
+    const alias = parse("/mlb/2026-09-09/min-det").date_alias;
+    try std.testing.expectEqualStrings("mlb", alias.league);
+    try std.testing.expectEqualStrings("2026-09-09", alias.date);
+    try std.testing.expectEqualStrings("min", alias.away);
+    try std.testing.expectEqualStrings("det", alias.home);
+    // Relative tokens ride verbatim like ?date= (serve resolves the zone).
+    for ([_]struct { path: []const u8, want: []const u8 }{
+        .{ .path = "/mlb/today/min-det", .want = "today" },
+        .{ .path = "/mlb/tomorrow/nyy-bos", .want = "tomorrow" },
+        .{ .path = "/mlb/yesterday/lad-sf", .want = "yesterday" },
+    }) |case| {
+        const route = parse(case.path);
+        try std.testing.expect(route == .date_alias);
+        try std.testing.expectEqualStrings(case.want, route.date_alias.date);
+    }
+    // Matchup case is preserved raw (matching is case-insensitive downstream).
+    const upper = parse("/mlb/2026-09-09/MIN-DET").date_alias;
+    try std.testing.expectEqualStrings("MIN", upper.away);
+    try std.testing.expectEqualStrings("DET", upper.home);
+    // Query strings ride along ignored (redirects carry no query).
+    try std.testing.expectEqualStrings("min", parse("/mlb/2026-09-09/min-det?color=0").date_alias.away);
+    // No /api/v1/ twins: JSON keeps ids.
+    try std.testing.expect(parse("/api/v1/mlb/2026-09-09/min-det") == .not_found);
+    try std.testing.expect(parse("/api/v1/mlb/today/min-det") == .not_found);
+    // Bad shapes stay not_found: no dash, two dashes, empty side, long
+    // side, non-alnum side, bad date, token casing, deeper paths.
+    try std.testing.expect(parse("/mlb/2026-09-09/mindet") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min--det") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/-det") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-detroit99") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-d.t") == .not_found);
+    try std.testing.expect(parse("/mlb/09-09/min-det") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-13-40/min-det") == .not_found);
+    try std.testing.expect(parse("/mlb/Today/min-det") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det/x") == .not_found);
+    // One trailing slash strips pre-parse, so the bare date rides the
+    // two-segment team split like its slashless twin (dispatch 404s it as
+    // an unknown team).
+    try std.testing.expectEqualStrings("2026-09-09", parse("/mlb/2026-09-09/").team.abbr);
+    // Existing two-segment regions are untouched by the alias shapes.
+    try std.testing.expect(parse("/mlb/a/b") == .not_found);
+    try std.testing.expect(parse("/mlb/phi") == .team);
+    try std.testing.expect(parse("/mlb/401816828") == .game);
+}
+
+test "week alias parses season, week, and matchup, human only" {
+    const alias = parse("/nfl/2026/week1/ne-sea").week_alias;
+    try std.testing.expectEqualStrings("nfl", alias.league);
+    try std.testing.expectEqualStrings("2026", alias.season);
+    try std.testing.expect(alias.week == 1);
+    try std.testing.expectEqualStrings("ne", alias.away);
+    try std.testing.expectEqualStrings("sea", alias.home);
+    // Week range 1-99; league slug rides verbatim (sport gate is dispatch).
+    try std.testing.expect(parse("/nfl/2026/week18/kc-buf").week_alias.week == 18);
+    try std.testing.expect(parse("/nfl/2026/week99/kc-buf").week_alias.week == 99);
+    try std.testing.expectEqualStrings("ncaaf", parse("/ncaaf/2026/week2/uga-tx").week_alias.league);
+    try std.testing.expectEqualStrings("mlb", parse("/mlb/2026/week1/nyy-bos").week_alias.league);
+    // No /api/v1/ twins: JSON keeps ids.
+    try std.testing.expect(parse("/api/v1/nfl/2026/week1/ne-sea") == .not_found);
+    // Bad shapes stay not_found: week 0/100, bad prefix, short season,
+    // bad matchup, missing segments, deeper paths.
+    try std.testing.expect(parse("/nfl/2026/week0/ne-sea") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week100/ne-sea") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/wk1/ne-sea") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week/ne-sea") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/weekx/ne-sea") == .not_found);
+    try std.testing.expect(parse("/nfl/26/week1/ne-sea") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week1/nesea") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week1/ne--sea") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week1/") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week1") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week1/ne-sea/x") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/ne-sea") == .not_found);
+}
+
+test "alias game-number suffix parses on both forms, human only" {
+    // Date form: -2 selects the second same-pair game, absent stays null
+    // (= first, current behavior).
+    const dated = parse("/mlb/2026-09-09/min-det-2").date_alias;
+    try std.testing.expectEqualStrings("min", dated.away);
+    try std.testing.expectEqualStrings("det", dated.home);
+    try std.testing.expect(dated.n.? == 2);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det").date_alias.n == null);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-1").date_alias.n.? == 1);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-99").date_alias.n.? == 99);
+    // Rides the relative tokens like the plain duel.
+    try std.testing.expect(parse("/mlb/today/min-det-2").date_alias.n.? == 2);
+    // Week form carries the same suffix.
+    const week = parse("/nfl/2026/week1/ne-sea-2").week_alias;
+    try std.testing.expect(week.week == 1);
+    try std.testing.expectEqualStrings("ne", week.away);
+    try std.testing.expect(week.n.? == 2);
+    try std.testing.expect(parse("/nfl/2026/week1/ne-sea").week_alias.n == null);
+    // No /api/v1/ twins for the suffixed shapes either.
+    try std.testing.expect(parse("/api/v1/mlb/2026-09-09/min-det-2") == .not_found);
+    try std.testing.expect(parse("/api/v1/nfl/2026/week1/ne-sea-2") == .not_found);
+    // Bad suffixes stay not_found: N of 0/100, non-digit tails, empty
+    // tails, extra dashes, and bad abbrevs alongside a good suffix.
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-0") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-100") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-x") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-2x") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min-det-2-3") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/min--det-2") == .not_found);
+    try std.testing.expect(parse("/mlb/2026-09-09/-det-2") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week1/ne-sea-0") == .not_found);
+    try std.testing.expect(parse("/nfl/2026/week1/ne-sea-100") == .not_found);
 }
 
 test "stream flag parses query values and Accept header" {
@@ -624,6 +1058,31 @@ test "standings routes parse before the game/team split" {
     try std.testing.expectEqualStrings("quidditch", parse("/quidditch/standings").standings.league);
 }
 
+test "teams routes parse before the game/team split" {
+    const short = parse("/nfl/teams").teams;
+    try std.testing.expectEqualStrings("nfl", short.league);
+    const api = parse("/api/v1/mlb/teams").teams;
+    try std.testing.expectEqualStrings("mlb", api.league);
+    try std.testing.expect(isJsonTarget("/api/v1/mlb/teams"));
+    try std.testing.expect(!isJsonTarget("/mlb/teams"));
+    // Case-insensitive like standings and team abbrevs; neighboring
+    // regions untouched.
+    try std.testing.expect(parse("/mlb/TEAMS") == .teams);
+    try std.testing.expect(parse("/mlb/Teams") == .teams);
+    try std.testing.expect(parse("/mlb/help") == .help);
+    try std.testing.expect(parse("/mlb/standings") == .standings);
+    try std.testing.expect(parse("/mlb/401816828") == .game);
+    try std.testing.expect(parse("/mlb/phi") == .team);
+    // Deeper paths are not routes; a bare /teams is a (unknown) league.
+    try std.testing.expect(parse("/mlb/teams/x") == .not_found);
+    try std.testing.expect(parse("/teams") == .scoreboard);
+    // Reserved words never ride the today shortcut as team abbrevs.
+    try std.testing.expect(parse("/mlb/teams/today") == .not_found);
+    // Unknown-league slugs still parse: the serve layer answers 404 via
+    // the league lookup, so the route carries the slug verbatim.
+    try std.testing.expectEqualStrings("quidditch", parse("/quidditch/teams").teams.league);
+}
+
 test "game one-line flag spellings parse on the detail route" {
     // Exact bug-report addresses: both spellings must set the flag.
     try std.testing.expect(parse("/mlb/401816856?0").game.oneline);
@@ -661,4 +1120,123 @@ test "game detail dispatch honors one-line for text only" {
     const api = parse("/api/v1/mlb/401816856?0").game;
     try std.testing.expect(!gameOneLine(api, formatFor("/api/v1/mlb/401816856?0", "*/*")));
     try std.testing.expect(!gameOneLine(alias, formatFor("/mlb/401816856?0", "application/json")));
+}
+
+test "llms.txt parses exact with query ignored" {
+    try std.testing.expect(parse("/llms.txt") == .llms);
+    try std.testing.expect(parse("/llms.txt?foo=bar") == .llms);
+    try std.testing.expect(parse("/llms.txt?color=0") == .llms);
+    try std.testing.expect(!isJsonTarget("/llms.txt"));
+    try std.testing.expect(!isJsonTarget("/llms.txt?foo=bar"));
+    // Near misses are not the agent page (one trailing slash strips
+    // pre-parse, so `/llms.txt/` IS the agent page).
+    try std.testing.expect(parse("/llms.txt/") == .llms);
+    try std.testing.expect(parse("/llms") == .scoreboard);
+}
+
+test "art kill-switch parses off case-insensitively, anything else is on" {
+    // Default: art on everywhere it is accepted.
+    try std.testing.expect(parse("/mlb").scoreboard.art);
+    try std.testing.expect(parse("/mlb/401816828").game.art);
+    try std.testing.expect(parse("/mlb/phi").team.art);
+    try std.testing.expect(parse("/all").all.art);
+    try std.testing.expect(parse("/nfl/standings").standings.art);
+    // `off` in any casing strips art; anything else keeps it on.
+    try std.testing.expect(!parse("/mlb?art=off").scoreboard.art);
+    try std.testing.expect(!parse("/mlb?art=OFF").scoreboard.art);
+    try std.testing.expect(!parse("/mlb?art=Off").scoreboard.art);
+    try std.testing.expect(parse("/mlb?art=on").scoreboard.art);
+    try std.testing.expect(parse("/mlb?art=0").scoreboard.art);
+    try std.testing.expect(parse("/mlb?art=false").scoreboard.art);
+    try std.testing.expect(parse("/mlb?art=").scoreboard.art);
+    try std.testing.expect(parse("/mlb?art=of").scoreboard.art);
+    // Rides every art-carrying route shape, human and API alike.
+    try std.testing.expect(!parse("/mlb/401816828?art=off").game.art);
+    try std.testing.expect(!parse("/mlb/phi?art=OFF").team.art);
+    try std.testing.expect(!parse("/all?date=2026-09-06&art=off").all.art);
+    try std.testing.expect(!parse("/nfl/standings?art=off").standings.art);
+    try std.testing.expect(!parse("/api/v1/mlb?art=off").scoreboard.art);
+    try std.testing.expect(!parse("/api/v1/mlb/PHI?art=off").team.art);
+    // Composes with the other display params.
+    const composed = parse("/mlb?width=80&height=3&art=off&color=0").scoreboard;
+    try std.testing.expect(!composed.art);
+    try std.testing.expect(composed.width.? == 80);
+    try std.testing.expect(composed.height.? == 3);
+    try std.testing.expect(composed.color.? == false);
+    // Redirects and mark-free pages carry no art flag.
+    try std.testing.expect(@TypeOf(parse("/mlb/PHI/today").today) == TodayRoute);
+    try std.testing.expect(@TypeOf(parse("/").home) == HomeRoute);
+}
+
+test "bare api root lists leagues like /api/v1/leagues" {
+    // No trailing slash used to fall into human slug parsing (league
+    // `api`, team `v1`); now it is the leagues listing. There is no
+    // separate API root route, so dispatch serves the same leagues body.
+    try std.testing.expect(parse("/api/v1") == .leagues);
+    try std.testing.expect(parse("/api/v1/") == .leagues);
+    try std.testing.expect(parse("/api/v1?foo=bar") == .leagues);
+    try std.testing.expect(isJsonTarget("/api/v1"));
+    try std.testing.expect(isJsonTarget("/api/v1/"));
+    try std.testing.expectEqual(Format.json, formatFor("/api/v1", "*/*"));
+    // Longer lookalikes are not the root: they ride the usual slug split.
+    try std.testing.expect(parse("/api/v10") != .leagues);
+    try std.testing.expect(parse("/api/v1x") != .leagues);
+    try std.testing.expect(!isJsonTarget("/api/v10"));
+}
+
+test "help segments match case-insensitively like standings" {
+    // Per-league spellings never fall into the team view, whatever case.
+    try std.testing.expect(parse("/mlb/HELP") == .help);
+    try std.testing.expect(parse("/mlb/Help") == .help);
+    try std.testing.expect(parse("/mlb/:HELP") == .help);
+    try std.testing.expect(parse("/mlb/:Help") == .help);
+    try std.testing.expect(parse("/api/v1/mlb/HELP") == .help);
+    try std.testing.expect(parse("/api/v1/mlb/:help") == .help);
+    // Global spellings (and the /api/v1/ twins) match whatever case.
+    try std.testing.expect(parse("/:HELP") == .help);
+    try std.testing.expect(parse("/HELP") == .help);
+    try std.testing.expect(parse("/Help") == .help);
+    try std.testing.expect(parse("/api/v1/HELP") == .help);
+    try std.testing.expect(parse("/api/v1/:HELP") == .help);
+    // Display flags ride along in any casing.
+    try std.testing.expect(parse("/mlb/HELP?0q").help.oneline);
+    try std.testing.expect(parse("/mlb/HELP?0q").help.quiet);
+    try std.testing.expect(parse("/HELP?T").help.color.? == false);
+    // Reserved-word guard on the today shortcut is case-insensitive too.
+    try std.testing.expect(parse("/mlb/HELP/today") == .not_found);
+    try std.testing.expect(parse("/mlb/Help/today") == .not_found);
+    // Almost-help still misses into the team view.
+    try std.testing.expect(parse("/mlb/HELPful") == .team);
+}
+
+test "one trailing slash strips pre-parse, root and double slash stay" {
+    // Single-segment routes parse like their bare twins.
+    try std.testing.expectEqualStrings("mlb", parse("/mlb/").scoreboard.league);
+    try std.testing.expect(parse("/all/") == .all);
+    try std.testing.expect(parse("/healthz/") == .health);
+    try std.testing.expect(parse("/api/v1/leagues/") == .leagues);
+    try std.testing.expect(parse("/docs/") == .docs);
+    try std.testing.expect(parse("/openapi.json/") == .openapi);
+    try std.testing.expect(parse("/llms.txt/") == .llms);
+    try std.testing.expect(parse("/favicon.svg/") == .favicon);
+    // Two-segment routes parse like their bare twins.
+    try std.testing.expectEqualStrings("PHI", parse("/mlb/PHI/").team.abbr);
+    try std.testing.expectEqualStrings("401816828", parse("/mlb/401816828/").game.id);
+    try std.testing.expect(parse("/mlb/standings/") == .standings);
+    try std.testing.expect(parse("/mlb/teams/") == .teams);
+    try std.testing.expect(parse("/mlb/help/") == .help);
+    try std.testing.expect(parse("/api/v1/mlb/") == .scoreboard);
+    try std.testing.expect(parse("/api/v1/mlb/standings/") == .standings);
+    // Queries survive the strip.
+    try std.testing.expectEqualStrings("2026-09-06", parse("/mlb/?date=2026-09-06").scoreboard.date.?);
+    try std.testing.expectEqualStrings("2026-09-06", parse("/all/?date=2026-09-06").all.date.?);
+    try std.testing.expect(parse("/mlb/?date=2026-13-40") == .bad_date);
+    // Root `/` stays home (never strips to empty).
+    try std.testing.expect(parse("/") == .home);
+    try std.testing.expectEqualStrings("2026-09-01", parse("/?date=2026-09-01").home.date.?);
+    // Only ONE slash strips: `//` stays 404 and doubled tails still miss.
+    try std.testing.expect(parse("//") == .not_found);
+    try std.testing.expect(parse("/mlb//") == .not_found);
+    try std.testing.expect(parse("/api/v1/leagues//") == .not_found);
+    try std.testing.expect(parse("/mlb/standings/x/") == .not_found);
 }

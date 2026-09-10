@@ -13,18 +13,22 @@ const table = @import("table.zig");
 const tz = @import("tz.zig");
 
 /// Text view: logo mark, header (name, record, standing), LIVE row when
-/// present, last results (up to 5), then the next games (up to 5). `height`
-/// caps the next tail (`+N more`); last games always show all five so the
-/// recent form reads at a glance. Empty when nothing is scheduled.
-pub fn renderText(allocator: std.mem.Allocator, view: schedule.TeamView, color: bool, width: ?u16, height: ?u16) ![]u8 {
+/// present, today's upcoming games top-center, last results, then the
+/// next games. `height` reaches the overflow tails (`+N more (?height=M)`
+/// with query links in the footer); last games always show so recent form
+/// reads at a glance. Empty when nothing is scheduled.
+/// Team-mark art kill-switch (`?art=off`): when `art` is false the logo
+/// block above the header is skipped outright — no dangling blank row —
+/// while the header and every section align exactly as with art on.
+pub fn renderTextArt(allocator: std.mem.Allocator, view: schedule.TeamView, color: bool, width: ?u16, height: ?u16, art: bool) ![]u8 {
     const cols: usize = @min(@max(width orelse 52, 52), 200);
-    const upcoming = view.next[0..@min(view.next.len, height orelse view.next.len)];
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     // Team logo mark above the header when the generator has one: raw
     // braille lines, no box, no padding (color sidecar when asked).
-    if (core.art.teamArt(view.league, view.team.abbrev, .xs)) |mark| {
+    const art_mark = if (art) core.art.teamArt(view.league, view.team.abbrev, .xs) else null;
+    if (art_mark) |mark| {
         const use_mark = if (color)
             core.art.teamArtColor(view.league, view.team.abbrev, .xs) orelse mark
         else
@@ -32,7 +36,7 @@ pub fn renderText(allocator: std.mem.Allocator, view: schedule.TeamView, color: 
         var lines = std.mem.splitScalar(u8, use_mark, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
-            try w.writeAll(line);
+            try table.writeContrastLine(w, line);
             try w.writeByte('\n');
         }
         try w.writeByte('\n');
@@ -66,80 +70,134 @@ pub fn renderText(allocator: std.mem.Allocator, view: schedule.TeamView, color: 
         defer allocator.free(live_line);
         try table.writeLine(w, live_line, cols, "1;31", color);
     }
+    // Today: flagged upcoming rows top-center, next[] then extra_next[].
+    // Flagged rows skip Next below, so nothing shows twice.
+    var today_open = false;
+    for (view.next) |game| {
+        if (!game.today) continue;
+        if (!today_open) {
+            try w.writeByte('\n');
+            try table.writeLine(w, "Today:", cols, null, color);
+            today_open = true;
+        }
+        try writeTeamGameFull(allocator, w, view.league, game, cols, color);
+    }
+    for (view.extra_next) |game| {
+        if (!game.today) continue;
+        if (!today_open) {
+            try w.writeByte('\n');
+            try table.writeLine(w, "Today:", cols, null, color);
+            today_open = true;
+        }
+        try writeTeamGameFull(allocator, w, view.league, game, cols, color);
+    }
+    // Overflow reach for the footer query link: a height revealing every
+    // hidden row on either side.
+    var any_shown = view.live != null or today_open;
     if (view.last.len > 0) {
         try w.writeByte('\n');
         try table.writeLine(w, "Last 5:", cols, null, color);
-        for (view.last) |game| {
-            const line = try gameLineFull(allocator, view.league, game);
-            defer allocator.free(line);
-            try table.writeLine(w, line, cols, null, color);
-        }
-    }
-    if (upcoming.len > 0) {
-        try w.writeByte('\n');
-        try table.writeLine(w, "Next 5:", cols, null, color);
-        for (upcoming) |game| {
-            const next_line = try gameLineFull(allocator, view.league, game);
-            defer allocator.free(next_line);
-            try table.writeLine(w, next_line, cols, null, color);
-            if (game.probable.len > 0) {
-                const line = try std.fmt.allocPrint(allocator, "  Probable: {s}", .{game.probable});
-                defer allocator.free(line);
-                try table.writeLine(w, line, cols, "2", color);
-            }
-        }
-        if (upcoming.len < view.next.len) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more", .{view.next.len - upcoming.len});
+        for (view.last) |game| try writeTeamGameFull(allocator, w, view.league, game, cols, color);
+        any_shown = true;
+        const shown_extra = view.extra_past[0..@min(view.extra_past.len, height orelse 0)];
+        for (shown_extra) |game| try writeTeamGameFull(allocator, w, view.league, game, cols, color);
+        if (shown_extra.len < view.extra_past.len) {
+            const more = try std.fmt.allocPrint(allocator, "+{d} more (?height={d})  /{s}/{s}?height={d}", .{ view.extra_past.len - shown_extra.len, view.extra_past.len, view.league, view.team.abbrev, view.extra_past.len });
             defer allocator.free(more);
             try table.writeLine(w, more, cols, "2", color);
         }
-    } else if (view.last.len == 0 and view.live == null) {
+    }
+    {
+        // Upcoming window over the raw array (today rows ride along in
+        // the indices but skip display); extras continue it below.
+        const upcoming = view.next[0..@min(view.next.len, height orelse view.next.len)];
+        var upcoming_total: usize = 0;
+        for (view.next) |game| if (!game.today) {
+            upcoming_total += 1;
+        };
+        var extra_total: usize = 0;
+        for (view.extra_next) |game| if (!game.today) {
+            extra_total += 1;
+        };
+        const shown_extra = view.extra_next[0..@min(view.extra_next.len, height orelse 0)];
+        var shown: usize = 0;
+        var shown_extra_unflagged: usize = 0;
+        for (shown_extra) |game| if (!game.today) {
+            shown_extra_unflagged += 1;
+        };
+        var next_open = false;
+        for (upcoming) |game| {
+            if (game.today) continue;
+            if (!next_open) {
+                try w.writeByte('\n');
+                try table.writeLine(w, "Next 5:", cols, null, color);
+                next_open = true;
+            }
+            try writeTeamGameFull(allocator, w, view.league, game, cols, color);
+            shown += 1;
+        }
+        for (shown_extra) |game| {
+            if (game.today) continue;
+            if (!next_open) {
+                try w.writeByte('\n');
+                try table.writeLine(w, "Next 5:", cols, null, color);
+                next_open = true;
+            }
+            try writeTeamGameFull(allocator, w, view.league, game, cols, color);
+        }
+        const hidden = (upcoming_total - shown) + (extra_total - shown_extra_unflagged);
+        if (hidden > 0) {
+            if (!next_open) {
+                try w.writeByte('\n');
+                try table.writeLine(w, "Next 5:", cols, null, color);
+                next_open = true;
+            }
+            // A height reaching every row on this side silences the
+            // trailer: the upcoming window and the extras window alike.
+            const side_height = @max(view.next.len, view.extra_next.len);
+            const more = try std.fmt.allocPrint(allocator, "+{d} more (?height={d})  /{s}/{s}?height={d}", .{ hidden, side_height, view.league, view.team.abbrev, side_height });
+            defer allocator.free(more);
+            try table.writeLine(w, more, cols, "2", color);
+        }
+        if (next_open) any_shown = true;
+    }
+    if (!any_shown) {
         try w.writeByte('\n');
         try table.writeLine(w, "No games scheduled.", cols, null, color);
     }
-    // depth: full-season overflow beyond Last/Next 5 (optional; skipped when
-    // absent). Each side shows up to `height orelse 5` rows with a `+N more`
-    // trailer, mirroring the Next tail. Earlier continues Last newest-first;
-    // Later continues Next chronological, with probable starters like Next.
-    if (view.extra_past.len > 0) {
-        try w.writeByte('\n');
-        try table.writeLine(w, "Earlier:", cols, null, color);
-        const shown_past = view.extra_past[0..@min(view.extra_past.len, @as(usize, height orelse 5))];
-        for (shown_past) |game| {
-            const line = try gameLineFull(allocator, view.league, game);
-            defer allocator.free(line);
-            try table.writeLine(w, line, cols, null, color);
-        }
-        if (shown_past.len < view.extra_past.len) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more", .{view.extra_past.len - shown_past.len});
-            defer allocator.free(more);
-            try table.writeLine(w, more, cols, "2", color);
-        }
-    }
-    if (view.extra_next.len > 0) {
-        try w.writeByte('\n');
-        try table.writeLine(w, "Later:", cols, null, color);
-        const shown_next = view.extra_next[0..@min(view.extra_next.len, @as(usize, height orelse 5))];
-        for (shown_next) |game| {
-            const next_line = try gameLineFull(allocator, view.league, game);
-            defer allocator.free(next_line);
-            try table.writeLine(w, next_line, cols, null, color);
-            if (game.probable.len > 0) {
-                const line = try std.fmt.allocPrint(allocator, "  Probable: {s}", .{game.probable});
-                defer allocator.free(line);
-                try table.writeLine(w, line, cols, "2", color);
-            }
-        }
-        if (shown_next.len < view.extra_next.len) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more", .{view.extra_next.len - shown_next.len});
-            defer allocator.free(more);
-            try table.writeLine(w, more, cols, "2", color);
-        }
-    }
-    // Back link to the league board, separated like any other section.
+    // Back link plus a query-param expansion link whenever overflow rows
+    // stay hidden (replaces the old Earlier/Later sections: previous and
+    // next history stay one click away without the wall of rows).
     try w.writeByte('\n');
     try w.print("/{s}\n", .{view.league});
+    {
+        const shown_past_extra = @min(view.extra_past.len, height orelse 0);
+        const shown_next_extra = @min(view.extra_next.len, height orelse 0);
+        const hidden = (view.extra_past.len - shown_past_extra) + (view.extra_next.len - shown_next_extra);
+        if (hidden > 0) {
+            const reach = @max(view.extra_past.len, view.next.len, view.extra_next.len);
+            try w.print("more: /{s}/{s}?height={d}\n", .{ view.league, view.team.abbrev, reach });
+        }
+    }
     return out.toOwnedSlice();
+}
+
+/// Wrapper with art on: existing callers keep rendering exactly as before.
+pub fn renderText(allocator: std.mem.Allocator, view: schedule.TeamView, color: bool, width: ?u16, height: ?u16) ![]u8 {
+    return renderTextArt(allocator, view, color, width, height, true);
+}
+
+/// One schedule row plus its probable starter, shared by every section
+/// so Today/Last/Next overflow all read the same.
+fn writeTeamGameFull(allocator: std.mem.Allocator, w: *std.Io.Writer, league_slug: []const u8, game: schedule.GameRef, cols: usize, color: bool) !void {
+    const line = try gameLineFull(allocator, league_slug, game);
+    defer allocator.free(line);
+    try table.writeLine(w, line, cols, null, color);
+    if (game.probable.len > 0) {
+        const pline = try std.fmt.allocPrint(allocator, "  Probable: {s}", .{game.probable});
+        defer allocator.free(pline);
+        try table.writeLine(w, pline, cols, "2", color);
+    }
 }
 
 /// Fit `s` to `cols` terminal cells through the shared `table.writeCell`,
@@ -209,27 +267,31 @@ fn gameLineFull(allocator: std.mem.Allocator, league: []const u8, game: schedule
 /// never ANSI, with links. Schedule rows link to their game views; the
 /// nav mirrors the scoreboard pages. Logo marks render as plain braille
 /// (no SGR in HTML). Sections breathe through blank lines, never rules.
-pub fn teamHtml(allocator: std.mem.Allocator, view: schedule.TeamView, league_slug: []const u8, width: ?u16, height: ?u16) ![]u8 {
+pub fn teamHtmlArt(allocator: std.mem.Allocator, view: schedule.TeamView, league_slug: []const u8, width: ?u16, height: ?u16, art: bool) ![]u8 {
     const cols: usize = @min(@max(width orelse 52, 52), 200);
-    const upcoming = view.next[0..@min(view.next.len, height orelse view.next.len)];
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     const title = try std.fmt.allocPrint(allocator, "{s} ({s})", .{ view.team.name, view.team.abbrev });
     defer allocator.free(title);
     try render.pageHead(w, title);
-    try w.writeAll("<pre>");
     // Colored logo mark as HTML rows: SGR runs become rgb spans via
     // `table.writeArtLineHtml` (mono marks emit plain glyphs). No box,
     // no padding — art lines are ragged by nature.
-    if (core.art.teamArtColor(view.league, view.team.abbrev, .xs) orelse
-        core.art.teamArt(view.league, view.team.abbrev, .xs)) |mark|
-    {
+    const html_mark = if (art)
+        core.art.teamArtColor(view.league, view.team.abbrev, .xs) orelse
+            core.art.teamArt(view.league, view.team.abbrev, .xs)
+    else
+        null;
+    if (html_mark) |mark| {
         var lines = std.mem.splitScalar(u8, mark, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
+            // Decorative logo: hidden from assistive tech (the header
+            // below names the team), never a link.
+            try w.writeAll("<span aria-hidden=\"true\">");
             try table.writeArtLineHtml(w, line, escapeByte);
-            try w.writeByte('\n');
+            try w.writeAll("</span>\n");
         }
         try w.writeByte('\n');
     }
@@ -242,7 +304,7 @@ pub fn teamHtml(allocator: std.mem.Allocator, view: schedule.TeamView, league_sl
         else
             try std.fmt.allocPrint(allocator, "{s} ({s})  {s}", .{ view.team.name, view.team.abbrev, zone_tag });
         defer allocator.free(header);
-        try render.writeHtmlLine(w, allocator, header, cols, null, null);
+        try render.writeHtmlH1(w, allocator, header, cols, null);
     }
     if (view.team.record_summary) |record| {
         const line = if (view.team.standing_summary) |standing|
@@ -259,67 +321,128 @@ pub fn teamHtml(allocator: std.mem.Allocator, view: schedule.TeamView, league_sl
         try render.writeHtmlLine(w, allocator, "LIVE NOW", cols, "live", null);
         try teamGameHtml(allocator, w, league_slug, live, "live", cols);
     }
+    // Today: flagged upcoming rows top-center (mirrors text). Flagged
+    // rows skip Next below, so nothing shows twice.
+    var today_open = false;
+    for (view.next) |game| {
+        if (!game.today) continue;
+        if (!today_open) {
+            try w.writeByte('\n');
+            try render.writeHtmlLine(w, allocator, "Today:", cols, null, null);
+            today_open = true;
+        }
+        try writeTeamGameFullHtml(allocator, w, league_slug, game, null, cols);
+    }
+    for (view.extra_next) |game| {
+        if (!game.today) continue;
+        if (!today_open) {
+            try w.writeByte('\n');
+            try render.writeHtmlLine(w, allocator, "Today:", cols, null, null);
+            today_open = true;
+        }
+        try writeTeamGameFullHtml(allocator, w, league_slug, game, null, cols);
+    }
+    const reach_height = @max(view.extra_past.len, view.next.len, view.extra_next.len);
+    const more_href = try std.fmt.allocPrint(allocator, "/{s}/{s}?height={d}", .{ league_slug, view.team.abbrev, reach_height });
+    defer allocator.free(more_href);
+    var any_shown = view.live != null or today_open;
     if (view.last.len > 0) {
         try w.writeByte('\n');
         try render.writeHtmlLine(w, allocator, "Last 5:", cols, null, null);
         for (view.last) |game| try teamGameHtml(allocator, w, league_slug, game, null, cols);
-    }
-    if (upcoming.len > 0) {
-        try w.writeByte('\n');
-        try render.writeHtmlLine(w, allocator, "Next 5:", cols, null, null);
-        for (upcoming) |game| {
-            try teamGameHtml(allocator, w, league_slug, game, null, cols);
-            if (game.probable.len > 0) {
-                const line = try std.fmt.allocPrint(allocator, "  Probable: {s}", .{game.probable});
-                defer allocator.free(line);
-                try render.writeHtmlLine(w, allocator, line, cols, "dim", null);
-            }
-        }
-        if (upcoming.len < view.next.len) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more", .{view.next.len - upcoming.len});
+        any_shown = true;
+        const shown_extra = view.extra_past[0..@min(view.extra_past.len, height orelse 0)];
+        for (shown_extra) |game| try teamGameHtml(allocator, w, league_slug, game, null, cols);
+        if (shown_extra.len < view.extra_past.len) {
+            const more = try std.fmt.allocPrint(allocator, "+{d} more (?height={d})", .{ view.extra_past.len - shown_extra.len, view.extra_past.len });
             defer allocator.free(more);
-            try render.writeHtmlLine(w, allocator, more, cols, "dim", null);
+            const href = try std.fmt.allocPrint(allocator, "/{s}/{s}?height={d}", .{ league_slug, view.team.abbrev, view.extra_past.len });
+            defer allocator.free(href);
+            try render.writeHtmlLine(w, allocator, more, cols, "dim", href);
         }
-    } else if (view.last.len == 0 and view.live == null) {
+    }
+    {
+        const upcoming = view.next[0..@min(view.next.len, height orelse view.next.len)];
+        var upcoming_total: usize = 0;
+        for (view.next) |game| if (!game.today) {
+            upcoming_total += 1;
+        };
+        var extra_total: usize = 0;
+        for (view.extra_next) |game| if (!game.today) {
+            extra_total += 1;
+        };
+        const shown_extra = view.extra_next[0..@min(view.extra_next.len, height orelse 0)];
+        var shown: usize = 0;
+        var shown_extra_unflagged: usize = 0;
+        for (shown_extra) |game| if (!game.today) {
+            shown_extra_unflagged += 1;
+        };
+        var next_open = false;
+        for (upcoming) |game| {
+            if (game.today) continue;
+            if (!next_open) {
+                try w.writeByte('\n');
+                try render.writeHtmlLine(w, allocator, "Next 5:", cols, null, null);
+                next_open = true;
+            }
+            try writeTeamGameFullHtml(allocator, w, league_slug, game, null, cols);
+            shown += 1;
+        }
+        for (shown_extra) |game| {
+            if (game.today) continue;
+            if (!next_open) {
+                try w.writeByte('\n');
+                try render.writeHtmlLine(w, allocator, "Next 5:", cols, null, null);
+                next_open = true;
+            }
+            try writeTeamGameFullHtml(allocator, w, league_slug, game, null, cols);
+        }
+        const hidden = (upcoming_total - shown) + (extra_total - shown_extra_unflagged);
+        if (hidden > 0) {
+            if (!next_open) {
+                try w.writeByte('\n');
+                try render.writeHtmlLine(w, allocator, "Next 5:", cols, null, null);
+                next_open = true;
+            }
+            const side_height = @max(view.next.len, view.extra_next.len);
+            const more = try std.fmt.allocPrint(allocator, "+{d} more (?height={d})", .{ hidden, side_height });
+            defer allocator.free(more);
+            const href = try std.fmt.allocPrint(allocator, "/{s}/{s}?height={d}", .{ league_slug, view.team.abbrev, side_height });
+            defer allocator.free(href);
+            try render.writeHtmlLine(w, allocator, more, cols, "dim", href);
+        }
+        if (next_open) any_shown = true;
+    }
+    if (!any_shown) {
         try w.writeByte('\n');
         try render.writeHtmlLine(w, allocator, "No games scheduled.", cols, null, null);
     }
-    // depth: full-season overflow beyond Last/Next 5 (optional; skipped when
-    // absent). Same caps and trailers as text; rows link to game views.
-    if (view.extra_past.len > 0) {
-        try w.writeByte('\n');
-        try render.writeHtmlLine(w, allocator, "Earlier:", cols, null, null);
-        const shown_past = view.extra_past[0..@min(view.extra_past.len, @as(usize, height orelse 5))];
-        for (shown_past) |game| try teamGameHtml(allocator, w, league_slug, game, null, cols);
-        if (shown_past.len < view.extra_past.len) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more", .{view.extra_past.len - shown_past.len});
-            defer allocator.free(more);
-            try render.writeHtmlLine(w, allocator, more, cols, "dim", null);
-        }
-    }
-    if (view.extra_next.len > 0) {
-        try w.writeByte('\n');
-        try render.writeHtmlLine(w, allocator, "Later:", cols, null, null);
-        const shown_next = view.extra_next[0..@min(view.extra_next.len, @as(usize, height orelse 5))];
-        for (shown_next) |game| {
-            try teamGameHtml(allocator, w, league_slug, game, null, cols);
-            if (game.probable.len > 0) {
-                const line = try std.fmt.allocPrint(allocator, "  Probable: {s}", .{game.probable});
-                defer allocator.free(line);
-                try render.writeHtmlLine(w, allocator, line, cols, "dim", null);
-            }
-        }
-        if (shown_next.len < view.extra_next.len) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more", .{view.extra_next.len - shown_next.len});
-            defer allocator.free(more);
-            try render.writeHtmlLine(w, allocator, more, cols, "dim", null);
-        }
-    }
+    // Overflow sections are gone (Earlier/Later removed): extras surface
+    // inside Last/Next above, and the footer query link below reaches
+    // anything still hidden.
     try w.writeAll("</pre><nav>");
     try w.print("<a href=\"/{s}\">scores</a>", .{league_slug});
     try w.print("<a href=\"/api/v1/{s}/{s}\">json</a>", .{ league_slug, view.team.abbrev });
+    {
+        const shown_past_extra = @min(view.extra_past.len, height orelse 0);
+        const shown_next_extra = @min(view.extra_next.len, height orelse 0);
+        if (view.extra_past.len > shown_past_extra or view.extra_next.len > shown_next_extra) {
+            try w.print("<a href=\"{s}\">more</a>", .{more_href});
+        }
+    }
     try render.closePageWithNav(w);
     return out.toOwnedSlice();
+}
+
+/// One schedule row plus its probable starter as HTML, shared by every
+/// section so Today/Last/Next overflow all read the same.
+fn writeTeamGameFullHtml(allocator: std.mem.Allocator, w: *std.Io.Writer, league_slug: []const u8, game: schedule.GameRef, css: ?[]const u8, cols: usize) !void {
+    try teamGameHtml(allocator, w, league_slug, game, css, cols);
+    if (game.probable.len > 0) {
+        const line = try std.fmt.allocPrint(allocator, "  Probable: {s}", .{game.probable});
+        defer allocator.free(line);
+        try render.writeHtmlLine(w, allocator, line, cols, "dim", null);
+    }
 }
 
 /// One schedule row as HTML: the fitted line linking to the game view.
@@ -344,6 +467,10 @@ fn teamGameHtml(allocator: std.mem.Allocator, w: *std.Io.Writer, league: []const
     try w.writeByte('\n');
 }
 
+/// Wrapper with art on: existing callers keep rendering exactly as before.
+pub fn teamHtml(allocator: std.mem.Allocator, view: schedule.TeamView, league_slug: []const u8, width: ?u16, height: ?u16) ![]u8 {
+    return teamHtmlArt(allocator, view, league_slug, width, height, true);
+}
 
 /// One-byte HTML escaper for `table.writeArtLineHtml`: escape `&<>"'`,
 /// pass glyph bytes through. Mirrors `render.escapeInto` per byte.
@@ -447,7 +574,7 @@ test "team text shows header, live, last, and next with probables" {
 test "team text honors height and colors live rows" {
     const capped = try renderText(std.testing.allocator, testView(), false, null, 1);
     defer std.testing.allocator.free(capped);
-    try std.testing.expect(std.mem.indexOf(u8, capped, "+1 more") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capped, "+1 more (?height=2)") != null);
     try std.testing.expect(std.mem.indexOf(u8, capped, "09-08") == null);
     try std.testing.expect(std.mem.indexOf(u8, capped, "09-07") != null);
 
@@ -484,6 +611,8 @@ test "team HTML links and never carries ANSI" {
     const page = try teamHtml(std.testing.allocator, testView(), "mlb", null, null);
     defer std.testing.allocator.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "<pre>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<h1 id=\"content\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Skip to content") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/scores\">") == null);
     // Schedule rows link to their game views; both last and next shown.
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/401814694\">") != null);
@@ -569,16 +698,25 @@ pub fn renderTextOneLine(arena: std.mem.Allocator, view: schedule.TeamView, colo
         try w.writeAll(" | ");
     }
     try w.writeAll("Last: ");
-    try writeResults(w, view.last);
+    try writeResults(w, arena, view.last);
     try w.writeAll(" | Next: ");
-    try writeResults(w, view.next);
+    try writeResults(w, arena, view.next);
     if (view.live) |live| {
         try w.writeAll(" | Live: ");
-        const s: []const u8 = if (live.result.len > 0) live.result else live.status;
-        if (color) {
-            try w.print("\x1b[1;31m{s}\x1b[0m", .{s});
+        if (live.result.len > 0) {
+            if (color) {
+                try w.print("\x1b[1;31m{s}\x1b[0m", .{live.result});
+            } else {
+                try w.writeAll(live.result);
+            }
         } else {
-            try w.writeAll(s);
+            const s = try tz.normalizeEastern(arena, live.status);
+            defer arena.free(s);
+            if (color) {
+                try w.print("\x1b[1;31m{s}\x1b[0m", .{s});
+            } else {
+                try w.writeAll(s);
+            }
         }
     }
     try w.writeByte('\n');
@@ -586,7 +724,9 @@ pub fn renderTextOneLine(arena: std.mem.Allocator, view: schedule.TeamView, colo
 }
 
 // one-line: comma-joined `result` (else `status`) list, or `none`.
-fn writeResults(w: *std.Io.Writer, games: []const schedule.GameRef) !void {
+// Empty results fall back to the ESPN status, folded to the generic ET
+// convention like every other displayed row time.
+fn writeResults(w: *std.Io.Writer, arena: std.mem.Allocator, games: []const schedule.GameRef) !void {
     if (games.len == 0) {
         try w.writeAll("none");
         return;
@@ -596,7 +736,9 @@ fn writeResults(w: *std.Io.Writer, games: []const schedule.GameRef) !void {
         if (game.result.len > 0) {
             try w.writeAll(game.result);
         } else {
-            try w.writeAll(game.status);
+            const status = try tz.normalizeEastern(arena, game.status);
+            defer arena.free(status);
+            try w.writeAll(status);
         }
     }
 }
@@ -735,15 +877,17 @@ fn depthOverflowView() schedule.TeamView {
     return view;
 }
 
-test "team depth overflow renders earlier and later with data, skips without" {
+test "team depth overflow hides extras by default, height reveals with query links" {
     const output = try renderText(std.testing.allocator, depthOverflowView(), false, null, null);
     defer std.testing.allocator.free(output);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Earlier:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Later:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "L 2-4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "/mlb/old1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "/mlb/fut1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Probable: Ranger Suarez") != null);
+    // No Earlier/Later sections: overflow hides behind trailers + footer.
+    try std.testing.expect(std.mem.indexOf(u8, output, "Earlier:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Later:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "/mlb/old1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "/mlb/fut1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "+1 more (?height=1)  /mlb/PHI?height=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "+1 more (?height=2)  /mlb/PHI?height=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "more: /mlb/PHI?height=2") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "\x1b[") == null);
     _ = try std.unicode.Utf8View.init(output);
     // Pipe-less document style: rows carry the fitted line only, with
@@ -751,7 +895,13 @@ test "team depth overflow renders earlier and later with data, skips without" {
     for ([_][]const u8{ "│", "┌", "└", "├", "─" }) |rule| {
         try std.testing.expect(std.mem.indexOf(u8, output, rule) == null);
     }
-    var lines = std.mem.splitScalar(u8, output, '\n');
+    // Explicit height reveals the overflow rows with pointers intact.
+    const tall = try renderText(std.testing.allocator, depthOverflowView(), false, null, 9);
+    defer std.testing.allocator.free(tall);
+    try std.testing.expect(std.mem.indexOf(u8, tall, "L 2-4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tall, "/mlb/old1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tall, "Probable: Ranger Suarez") != null);
+    var lines = std.mem.splitScalar(u8, tall, '\n');
     var found = false;
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "/mlb/fut1") == null) continue;
@@ -759,6 +909,9 @@ test "team depth overflow renders earlier and later with data, skips without" {
         try std.testing.expectEqualStrings("09-09 vs NYM 3:05 PM  /mlb/fut1", line);
     }
     try std.testing.expect(found);
+    // Fully revealed: no trailers, no footer query link.
+    try std.testing.expect(std.mem.indexOf(u8, tall, "more:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tall, "+1 more") == null);
 
     const bare = try renderText(std.testing.allocator, testView(), false, null, null);
     defer std.testing.allocator.free(bare);
@@ -780,8 +933,40 @@ test "team depth overflow honors height with trailers" {
     try std.testing.expect(std.mem.indexOf(u8, capped, "/mlb/f1") != null);
     try std.testing.expect(std.mem.indexOf(u8, capped, "/mlb/f2") != null);
     try std.testing.expect(std.mem.indexOf(u8, capped, "/mlb/f3") == null);
-    try std.testing.expect(std.mem.indexOf(u8, capped, "+1 more") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capped, "+1 more (?height=3)") != null);
     _ = try std.unicode.Utf8View.init(capped);
+}
+
+test "team today section leads with flagged rows, skips them below" {
+    var view = testView();
+    var next = [_]schedule.GameRef{ view.next[0], view.next[1] };
+    next[0].today = true;
+    view.next = &next;
+    const output = try renderText(std.testing.allocator, view, false, null, null);
+    defer std.testing.allocator.free(output);
+    // Today opens before Last, carries the flagged game once with link.
+    const today_at = std.mem.indexOf(u8, output, "Today:").?;
+    const last_at = std.mem.indexOf(u8, output, "Last 5:").?;
+    const next_at = std.mem.indexOf(u8, output, "Next 5:").?;
+    try std.testing.expect(today_at < last_at);
+    try std.testing.expect(last_at < next_at);
+    try std.testing.expect(std.mem.indexOf(u8, output, "09-07 vs ATL 1:05 PM  /mlb/live1") != null);
+    var count: usize = 0;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, output, cursor, "09-07 vs ATL 1:05 PM")) |at| {
+        count += 1;
+        cursor = at + 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), count);
+    // Next 5 shows the unflagged game only.
+    try std.testing.expect(std.mem.indexOf(u8, output[next_at..], "09-08 at ATL 1:05 PM") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output[next_at..], "09-07 vs ATL") == null);
+    _ = try std.unicode.Utf8View.init(output);
+    const page = try teamHtml(std.testing.allocator, view, "mlb", null, null);
+    defer std.testing.allocator.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Today:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/live1\">09-07 vs ATL 1:05 PM</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
 }
 
 test "team depth overflow html links and escapes, never ansi" {
@@ -793,13 +978,21 @@ test "team depth overflow html links and escapes, never ansi" {
     view.extra_next = &refs;
     const page = try teamHtml(std.testing.allocator, view, "mlb", null, null);
     defer std.testing.allocator.free(page);
-    try std.testing.expect(std.mem.indexOf(u8, page, "Earlier:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "Later:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/old1\">") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/fut1\">") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "A &amp; B &lt;ace&gt;") != null);
+    // No Earlier/Later sections: overflow hides behind trailers + footer.
+    try std.testing.expect(std.mem.indexOf(u8, page, "Earlier:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Later:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "/mlb/old1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "/mlb/fut1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, ">more</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
     _ = try std.unicode.Utf8View.init(page);
+    // Explicit height reveals the overflow rows with links and escapes.
+    const tall = try teamHtml(std.testing.allocator, view, "mlb", null, 9);
+    defer std.testing.allocator.free(tall);
+    try std.testing.expect(std.mem.indexOf(u8, tall, "<a href=\"/mlb/old1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tall, "<a href=\"/mlb/fut1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tall, "A &amp; B &lt;ace&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tall, ">more</a>") == null);
 
     const bare = try teamHtml(std.testing.allocator, testView(), "mlb", null, null);
     defer std.testing.allocator.free(bare);
@@ -824,3 +1017,94 @@ test "team depth overflow rides the json wire format additively" {
     try std.testing.expectEqual(@as(usize, 0), legacy.extra_next.len);
 }
 
+test "team trailers hint at ?height= and empty results read ET" {
+    // Capped Next tail names the height that lists everything.
+    const capped = try renderText(std.testing.allocator, testView(), false, null, 1);
+    defer std.testing.allocator.free(capped);
+    try std.testing.expect(std.mem.indexOf(u8, capped, "+1 more (?height=2)") != null);
+    const page = try teamHtml(std.testing.allocator, testView(), "mlb", null, 1);
+    defer std.testing.allocator.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "+1 more (?height=2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    // Empty results fall back to the ESPN status, folded to generic ET.
+    var view = testView();
+    var next = [_]schedule.GameRef{ view.next[0], view.next[1] };
+    next[0].result = "";
+    next[0].status = "9/7 - 1:05 PM EDT";
+    next[1].result = "";
+    next[1].status = "1/15 - 7:00 PM EST";
+    view.next = &next;
+    view.last = &.{};
+    view.live = null;
+    const quiet = try renderTextOneLine(std.testing.allocator, view, false, true);
+    defer std.testing.allocator.free(quiet);
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "9/7 - 1:05 PM ET, 1/15 - 7:00 PM ET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "EDT") == null);
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "EST") == null);
+}
+
+fn containsBraille(s: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < s.len) : (i += 1) {
+        if (s[i] == 0xE2 and s[i + 1] >= 0xA0 and s[i + 1] <= 0xA3) return true;
+    }
+    return false;
+}
+
+test "art off strips the team logo, header leads with no dangling blank" {
+    const arena = std.testing.allocator;
+    // Precondition: PHI really ships a mark, so the strip is meaningful.
+    try std.testing.expect(core.art.teamArt("mlb", "PHI", .xs) != null);
+    const view = testView();
+    const on = try renderText(arena, view, false, null, null);
+    defer arena.free(on);
+    try std.testing.expect(containsBraille(on));
+    const off = try renderTextArt(arena, view, false, null, null, false);
+    defer arena.free(off);
+    try std.testing.expect(!containsBraille(off));
+    _ = try std.unicode.Utf8View.init(off);
+    // No dangling blank art row: the header opens the page.
+    try std.testing.expect(std.mem.startsWith(u8, off, "Philadelphia Phillies (PHI)"));
+    // Layout intact: art-off equals art-on minus the leading mark block
+    // (braille lines plus the single blank breathing row after them).
+    var header_at: usize = 0;
+    var on_lines = std.mem.splitScalar(u8, on, '\n');
+    while (on_lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Philadelphia Phillies (PHI)")) break;
+        header_at += line.len + 1;
+    }
+    try std.testing.expect(header_at < on.len);
+    try std.testing.expectEqualStrings(on[header_at..], off);
+    // Sections survive: record, live, last, next, probables.
+    for ([_][]const u8{ "80-63", "LIVE NOW", "Last 5:", "Next 5:", "Probable: Jesus Luzardo" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, off, token) != null);
+    }
+    // Colored art-off skips the mark too (not just uncolors it).
+    const off_color = try renderTextArt(arena, view, true, null, null, false);
+    defer arena.free(off_color);
+    try std.testing.expect(!containsBraille(off_color));
+    try std.testing.expect(std.mem.indexOf(u8, off_color, "\x1b[1;31m") != null);
+    // Art on is the default: the wrapper renders byte-identically.
+    const explicit = try renderTextArt(arena, view, false, null, null, true);
+    defer arena.free(explicit);
+    try std.testing.expectEqualStrings(on, explicit);
+}
+
+test "art-off team HTML carries no marks, no logo spans" {
+    const arena = std.testing.allocator;
+    const view = testView();
+    const page = try teamHtmlArt(arena, view, "mlb", null, null, false);
+    defer arena.free(page);
+    try std.testing.expect(!containsBraille(page));
+    try std.testing.expect(std.mem.indexOf(u8, page, "rgb(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Philadelphia Phillies (PHI)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/401814694\">") != null);
+    _ = try std.unicode.Utf8View.init(page);
+    // Art on keeps its spans (precondition check, mirrors the text test).
+    const on_page = try teamHtml(arena, view, "mlb", null, null);
+    defer arena.free(on_page);
+    if (core.art.teamArtColor("mlb", "PHI", .xs) != null) {
+        try std.testing.expect(std.mem.indexOf(u8, on_page, "<span style=\"color:rgb(") != null);
+    }
+}

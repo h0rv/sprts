@@ -26,6 +26,34 @@ curl 'localhost:8080/mlb?date=2026-09-06'
 Set `PORT` or `SPRTS_PORT` to change the port. Set `SPRTS_HOST` to change the
 listen address. The default address is `0.0.0.0`.
 
+## Shell CLI
+
+`tools/sprts.sh` is a dependency-free (`curl` only) shell function. Drop it
+in `~/.local/bin/` as `sprts` (it runs directly) or source it from your rc
+file, then register favorites:
+
+```sh
+cp tools/sprts.sh ~/.local/bin/sprts && chmod +x ~/.local/bin/sprts
+export SPRTS_LEAGUE=mlb SPRTS_TEAM=PHI   # e.g. in .zshrc
+```
+
+```sh
+sprts                  # home: every league today
+sprts mlb              # scoreboard
+sprts mlb phi          # team page
+sprts mlb 401816856    # one game (digits = game id)
+sprts mlb tomorrow     # any date word or YYYY-MM-DD
+sprts team             # $SPRTS_LEAGUE/$SPRTS_TEAM
+sprts watch mlb        # re-curl every 15s until Ctrl-C
+sprts --json mlb       # /api/v1/... instead of text
+```
+
+For push-style updates instead of polling, stream server-sent events:
+
+```sh
+curl -N 'https://sprts.horv.co/mlb?stream=sse'
+```
+
 ## Run it with Docker
 
 ```sh
@@ -64,6 +92,40 @@ spec is generated from the server source and served at `/openapi.json`.
 Use `?format=text` or `?format=html` to force a format. The response
 also honors `Accept: application/json` for scripts. ANSI color is on by
 default for text output. Use `?color=0` to turn it off.
+
+## Pretty games, lineups, streams, and terminal tweaks
+
+```sh
+curl localhost:8080/mlb/2026-09-09/min-det     # date game alias, 302 to /{league}/{id}
+curl localhost:8080/nfl/2026/week1/ne-sea     # football week alias, 302 likewise
+curl localhost:8080/mlb/PHI/today             # today's game, else the team page
+curl 'localhost:8080/mlb?art=off'              # strip braille team marks
+curl -N 'localhost:8080/mlb?stream=sse'        # live text feed (or Accept: text/event-stream)
+```
+
+- Game aliases are human only (no `/api/v1/` twins, JSON keeps ids) and
+  never render: `/{league}/{YYYY-MM-DD}/{away}-{home}` (lowercase abbrevs;
+  `today|tomorrow|yesterday` also work) and football-only
+  `/{league}/{YYYY}/week{N}/{away}-{home}` (N = 1-99) both 302 to the
+  canonical `/{league}/{id}`. A doubleheader shares the pair, so the first
+  board listing wins.
+- `/{league}/{abbr}/today` redirects to the team's game today and falls
+  back to the team page when there is none. The `/api/v1/` twin keeps the
+  API address family on redirect.
+- Baseball game pages (`/{league}/{id}`) print full starting lineups, nine
+  per side with order, position, and H-AB, when ESPN ships a batting group.
+  Lineups replace the leaders section; other sports keep leaders.
+- `?stream=sse` (also `1`/`true`, any case) or `Accept: text/event-stream`
+  streams the scoreboard as text-only SSE: `data:` lines with blank-line
+  terminators, a clear-screen escape per event for in-place redraw, and
+  `: ping` keepalives. Use `curl -N`. JSON and HTML always return a single
+  response.
+- `?art=off` (any case) strips the braille team-mark logos for terminals
+  without braille. Anything else, including absent, keeps art on. Layout is
+  unchanged, just no art rows. `?0` one-line output never prints marks.
+- Text home pages (`/` and `/all`) print a plaintext ASCII `sprts` banner
+  above the heading. HTML and JSON never show it; `?quiet=1` drops it with
+  the rest of the header chrome.
 
 ## Repository layout
 
