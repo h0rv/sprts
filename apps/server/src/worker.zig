@@ -52,6 +52,7 @@ const edge = @import("edge_cache.zig");
 const digest = @import("digest.zig");
 const stream = @import("stream.zig");
 const tz = @import("tz.zig");
+const tour = @import("tour.zig");
 
 const default_base_url = "https://site.api.espn.com/apis/site/v2";
 
@@ -189,8 +190,8 @@ pub fn fetch(request: *workers.Request, env: *workers.Env, _: *workers.Context) 
                 .text => if (home_route.oneline)
                     try render.homeOneLineWithZone(alloc, boards, color, zone)
                 else
-                    try render.homeLiveWithZone(alloc, color, host, boards, day, home_route.quiet, zone),
-                .html => try render.homeHtmlLive(alloc, host, boards, day, home_route.quiet),
+                    try render.homeLiveWithZone(alloc, color, host, boards, day, home_route.quiet, zone, home_route.date != null),
+                .html => try render.homeHtmlLive(alloc, host, boards, day, home_route.quiet, home_route.date != null),
                 .json => try render.leaguesJson(alloc),
             };
             return staticResponse(body, contentType(format), null);
@@ -230,6 +231,8 @@ pub fn fetch(request: *workers.Request, env: *workers.Env, _: *workers.Context) 
         .date_alias => |route| return serveDateAlias(env, alloc, route, format, zone),
         .week_alias => |route| return serveWeekAlias(env, alloc, route, format),
         .standings => |route| return serveStandings(env, alloc, route, format, zone),
+        .tour => |route| return serveTour(alloc, route, format),
+        .tour_asset => |route| return serveTourAsset(route),
         .teams => |route| return serveTeams(env, alloc, route, format),
     }
 }
@@ -303,15 +306,15 @@ fn serveBoard(
     };
 
     // Single normalized board fetch; every format renders from this board.
-    // ?week= threads into fetchWeek directly (never cached: the board key
-    // is (slug, day), and a week selector must not poison date entries).
-    const board = adapter.fetchWeek(alloc, league, day, route.week) catch {
+    // ?week=/seasontype threads into fetchWeek directly (never cached: the
+    // board key is (slug, day), and a selector must not poison date entries).
+    const board = adapter.fetchWeek(alloc, league, day, route.week, route.seasontype) catch {
         workers.log("upstream ESPN fetch failed for {s} {s}", .{ slug, day });
         // Manual stale-on-upstream-error: same 300s bucket, so age < 300s.
-        // Week boards skip the stale path (nothing cached under the key).
+        // Selector boards skip the stale path (nothing cached under the key).
         // Both TTL variants are probed (live first): the cached render's
         // liveness is only known to its key.
-        if (route.week == null) {
+        if (route.week == null and route.seasontype == null) {
             if (cache.match(.{ .url = stale_live })) |stale| {
                 var resp = stale.clone();
                 resp.setHeader("cache-control", edge.client_cache_control);
@@ -1015,6 +1018,33 @@ fn serveTeams(
     return resp;
 }
 
+/// Read-only terminal tour (`/{league}/tour`, `/tour`): same-origin HTML
+/// page loading vendored xterm.js, fed by the text SSE stream. Ignores
+/// content negotiation (curl gets the page too); unknown leagues 404
+/// like the scoreboard. Static render, never written to the edge cache.
+fn serveTour(
+    alloc: std.mem.Allocator,
+    route: router.TourRoute,
+    format: router.Format,
+) !workers.Response {
+    if (route.league) |slug| {
+        const league = core.leagues.find(slug) orelse {
+            return errorResponse(alloc, "unknown league; see /api/v1/leagues", format, .not_found);
+        };
+        return staticResponse(try tour.tourHtml(alloc, league.slug), tour.html_content_type, null);
+    }
+    return staticResponse(try tour.tourHtml(alloc, null), tour.html_content_type, null);
+}
+
+/// Vendored xterm.js bytes for the tour page (favicon pattern: own
+/// content type, never the edge cache).
+fn serveTourAsset(route: router.TourAssetRoute) workers.Response {
+    const is_js = std.mem.eql(u8, route.name, "xterm.min.js");
+    const body = if (is_js) tour.xterm_js else tour.xterm_css;
+    const content_type = if (is_js) tour.js_content_type else tour.css_content_type;
+    return staticResponse(body, content_type, null);
+}
+
 fn errorResponse(
     alloc: std.mem.Allocator,
     message: []const u8,
@@ -1066,7 +1096,15 @@ fn serveAll(
     // include oneline: ?0 renders a different body than the full digest.
     // Art joins the tag too: digest sections carry scoreboard marks.
     const tag = try variantTag(alloc, format, route.width, route.height, color, format == .text and route.oneline, zone, route.art, false);
-    const digest_key = try edge.boardKey(alloc, "all", day, tag);
+    // Dated digests skip off-day leagues (see digest.textWithZoneArt), so
+    // an explicit ?date=<today> must key apart from the dateless entry:
+    // same day, different bodies. One-line bodies already skip empties in
+    // every mode (see allOneLine), so only the full digest needs the bit.
+    const variant_tag = if (route.date != null and !(format == .text and route.oneline))
+        try std.fmt.allocPrint(alloc, "{s}/dated", .{tag})
+    else
+        tag;
+    const digest_key = try edge.boardKey(alloc, "all", day, variant_tag);
     const fresh_key = try edge.freshKey(alloc, digest_key, epoch_s, false);
     const cache = workers.Cache.default();
     // Fresh hit: same 30s bucket, so age < 30s. Serve the stored render.
@@ -1091,8 +1129,8 @@ fn serveAll(
         .text => if (route.oneline)
             try serveAllOneLine(alloc, sections, color, route.quiet, zone)
         else
-            try digest.textWithZoneArt(alloc, sections, day, color, route.width, route.height, route.quiet, zone, route.art),
-        .html => try digest.htmlWithZoneArt(alloc, sections, day, route.width, route.height, route.quiet, zone, route.art),
+            try digest.textWithZoneArt(alloc, sections, day, color, route.width, route.height, route.quiet, zone, route.art, route.date != null),
+        .html => try digest.htmlWithZoneArt(alloc, sections, day, route.width, route.height, route.quiet, zone, route.art, route.date != null),
         .json => try digest.json(alloc, sections, day),
     };
     var resp = staticResponse(body, contentType(format), "miss");

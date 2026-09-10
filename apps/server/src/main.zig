@@ -146,8 +146,8 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 .text => if (home_route.oneline)
                     try server_app.render.homeOneLineWithZone(arena, boards, color, zone)
                 else
-                    try server_app.render.homeLiveWithZone(arena, color, host, boards, day, home_route.quiet, zone),
-                .html => try server_app.render.homeHtmlLive(arena, host, boards, day, home_route.quiet),
+                    try server_app.render.homeLiveWithZone(arena, color, host, boards, day, home_route.quiet, zone, home_route.date != null),
+                .html => try server_app.render.homeHtmlLive(arena, host, boards, day, home_route.quiet, home_route.date != null),
                 .json => try server_app.render.leaguesJson(arena),
             };
             try respond(request, body, format, .ok, commonHeaders());
@@ -184,16 +184,16 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             // SSE is a text-only progressive render: JSON and HTML shape a
             // document, not a redraw loop. Header- or query-triggered stream
             // requests on those formats get the normal single response.
-            // A ?week= board also takes the single response: the shared
-            // stream poll key has no week component, so week boards never
-            // join the shared poll.
+            // A ?week=/seasontype board also takes the single response: the
+            // shared stream poll key has no week component, so selector
+            // boards never join the shared poll.
             const wants_sse = score_route.stream or server_app.router.wantsStream(target, accept);
-            if (wants_sse and format == .text and score_route.week == null) {
+            if (wants_sse and format == .text and score_route.week == null and score_route.seasontype == null) {
                 status = .ok;
                 // GET only: HEAD must not start an open-ended body. Fall back
                 // to the normal single response, consistent with non-stream.
                 if (request.head.method == .HEAD) {
-                    const board_once = adapter.fetchWeek(arena, league, day, score_route.week) catch |err| {
+                    const board_once = adapter.fetchWeek(arena, league, day, score_route.week, score_route.seasontype) catch |err| {
                         status = .bad_gateway;
                         std.log.warn("ESPN request failed for {s}: {t}", .{ league.slug, err });
                         try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
@@ -206,12 +206,13 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 try serveSse(allocator, arena, io, request, adapter, subscriber_counts, subscriber_mutex, shared_poll, league, day, score_route, color_default, zone);
                 return;
             }
-            // ?week= boards bypass the cache: the board key is (slug, day)
-            // and a week selector must never poison date-driven entries.
-            // Direct fetchWeek keeps the default null path cached as before.
-            if (score_route.week != null) {
+            // ?week=/seasontype boards bypass the cache: the board key is
+            // (slug, day) and a selector must never poison date-driven
+            // entries. Direct fetchWeek keeps the default null path cached
+            // as before.
+            if (score_route.week != null or score_route.seasontype != null) {
                 const week_start = std.Io.Clock.Timestamp.now(io, .awake);
-                const board = adapter.fetchWeek(arena, league, day, score_route.week) catch |err| {
+                const board = adapter.fetchWeek(arena, league, day, score_route.week, score_route.seasontype) catch |err| {
                     upstream_ms = elapsedMs(week_start, io);
                     status = .bad_gateway;
                     std.log.warn("ESPN request failed for {s}: {t}", .{ league.slug, err });
@@ -269,8 +270,8 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
                 .text => if (all_route.oneline)
                     try allOneLine(arena, sections, color, all_route.quiet, zone)
                 else
-                    try server_app.digest.textWithZoneArt(arena, sections, day, color, all_route.width, all_route.height, all_route.quiet, zone, all_route.art),
-                .html => try server_app.digest.htmlWithZoneArt(arena, sections, day, all_route.width, all_route.height, all_route.quiet, zone, all_route.art),
+                    try server_app.digest.textWithZoneArt(arena, sections, day, color, all_route.width, all_route.height, all_route.quiet, zone, all_route.art, all_route.date != null),
+                .html => try server_app.digest.htmlWithZoneArt(arena, sections, day, all_route.width, all_route.height, all_route.quiet, zone, all_route.art, all_route.date != null),
                 .json => try server_app.digest.json(arena, sections, day),
             };
             try respond(request, body, format, .ok, commonHeaders());
@@ -526,6 +527,38 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             const extra = cacheHeaders(cache_state);
             try respond(request, body, format, .ok, &extra);
         },
+        .tour => |tour_route| {
+            // Read-only terminal tour: same-origin HTML page loading
+            // vendored xterm.js, fed by the text SSE stream. Ignores
+            // content negotiation (curl gets the page too); unknown
+            // leagues 404 like the scoreboard.
+            if (tour_route.league) |slug| {
+                const league = core.leagues.find(slug) orelse {
+                    status = .not_found;
+                    try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
+                    return;
+                };
+                status = .ok;
+                try respond(request, try server_app.tour.tourHtml(arena, league.slug), .html, .ok, commonHeaders());
+            } else {
+                status = .ok;
+                try respond(request, try server_app.tour.tourHtml(arena, null), .html, .ok, commonHeaders());
+            }
+        },
+        .tour_asset => |asset| {
+            // Vendored xterm.js bytes with their own content type (not a
+            // Format: respond() only maps text/html/json) — favicon
+            // pattern, long-cache immutable vendor bytes.
+            status = .ok;
+            const is_js = std.mem.eql(u8, asset.name, "xterm.min.js");
+            const body = if (is_js) server_app.tour.xterm_js else server_app.tour.xterm_css;
+            const content_type = if (is_js) server_app.tour.js_content_type else server_app.tour.css_content_type;
+            var asset_headers: [3]std.http.Header = undefined;
+            asset_headers[0] = .{ .name = "content-type", .value = content_type };
+            asset_headers[1] = .{ .name = "cache-control", .value = "public, max-age=86400" };
+            asset_headers[2] = .{ .name = "x-content-type-options", .value = "nosniff" };
+            try request.respond(body, .{ .status = status, .extra_headers = asset_headers[0..] });
+        },
         .teams => |teams_route| {
             // JSON-only endpoint (no text/HTML twin): the team list is a
             // picker payload for JSON clients, and no text table exists
@@ -603,6 +636,8 @@ fn routeLabel(arena: std.mem.Allocator, route: server_app.router.Route) ![]u8 {
         .date_alias => |r| std.fmt.allocPrint(arena, "date-alias/{s}/{s}", .{ r.league, r.date }),
         .week_alias => |r| std.fmt.allocPrint(arena, "week-alias/{s}/{s}", .{ r.league, r.season }),
         .standings => |r| std.fmt.allocPrint(arena, "standings/{s}", .{r.league}),
+        .tour => |r| if (r.league) |slug| try std.fmt.allocPrint(arena, "tour/{s}", .{slug}) else arena.dupe(u8, "tour"),
+        .tour_asset => |r| std.fmt.allocPrint(arena, "tour-asset/{s}", .{r.name}),
         .teams => |r| std.fmt.allocPrint(arena, "teams/{s}", .{r.league}),
     };
 }
