@@ -10,13 +10,6 @@ const table = @import("table.zig");
 const tz = @import("tz.zig");
 const view = @import("view.zig");
 
-/// Box-table surface, re-exported from the shared `table` module so views
-/// that reached these through `render` (e.g. `team_view`) keep compiling
-/// during the migration. New code should import `table.zig` directly.
-pub const writeCell = table.writeCell;
-pub const writeCellRight = table.writeCellRight;
-pub const writeGameMarks = table.writeGameMarks;
-
 /// Classic box: 52 terminal columns, 50 between the borders.
 const default_inner_width = 50;
 
@@ -57,6 +50,49 @@ pub fn validatedJson(comptime T: type, allocator: std.mem.Allocator, value: T) !
 
 pub fn json(allocator: std.mem.Allocator, board: domain.Scoreboard) ![]u8 {
     return validatedJson(domain.Scoreboard, allocator, board);
+}
+
+test "scoreboard json carries both id and slug" {
+    // Additive slug: every game row carries its day-unique human id next
+    // to the numeric one, which stays the resolution address. Parse-back
+    // through the shared gate proves the shape still validates.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const board: domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "1",
+                .slug = "min-det",
+                .name = "",
+                .starts_at = "2026-09-09T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{},
+            },
+            .{
+                .id = "race",
+                .slug = "event-2",
+                .name = "Grand Prix",
+                .starts_at = "2026-09-09T13:00Z",
+                .state = "pre",
+                .status = "Scheduled",
+                .participants = &.{},
+            },
+        },
+    };
+    const body = try json(arena, board);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"id\": \"1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"slug\": \"min-det\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"slug\": \"event-2\"") != null);
+    const parsed = try std.json.parseFromSliceLeaky(domain.Scoreboard, arena, body, .{});
+    try std.testing.expectEqualStrings("1", parsed.games[0].id);
+    try std.testing.expectEqualStrings("min-det", parsed.games[0].slug);
+    try std.testing.expectEqualStrings("event-2", parsed.games[1].slug);
 }
 
 /// `width` is total terminal columns of the document (no frame takes
@@ -102,12 +138,21 @@ pub fn textWithZoneArt(allocator: std.mem.Allocator, board: domain.Scoreboard, c
             if (color and participant.winner) try w.writeAll("\x1b[0m");
             try w.writeByte('\n');
         }
-        if (art) try writeGameMarks(w, allocator, board.league, &game, cols, color);
+        if (art) try table.writeGameMarks(w, allocator, board.league, &game, cols, color);
+        // TV broadcaster the provider carried on the game row (first
+        // ESPN `broadcasts[].names` entry, geo-feed fallback): one `TV:`
+        // line per game, skipped when the provider supplies none. The
+        // HTML linkifier escapes it as plain text (see
+        // writeLinkedScoreboard's TV branch), so visible text matches.
+        if (game.network) |network| {
+            const tv_line = try std.fmt.allocPrint(allocator, "TV: {s}", .{network});
+            defer allocator.free(tv_line);
+            try table.writeLine(w, tv_line, cols, null, color);
+        }
         // Plain-text pointer to the game view; the HTML renderer turns
         // the status row into a real link instead (see scoreHtml).
         {
-            const first_abbr = if (game.participants.len > 0) game.participants[0].abbreviation else "";
-            const game_link = try view.scoreGameLink(allocator, board.league, game.id, first_abbr);
+            const game_link = try view.scoreGameLink(allocator, board.league, board.date, game);
             defer allocator.free(game_link);
             try table.writeLine(w, game_link, cols, "2", color);
         }
@@ -161,30 +206,9 @@ fn colorize(w: *std.Io.Writer, code: []const u8, s: []const u8, enabled: bool) !
     try w.writeAll("\x1b[0m");
 }
 
-/// Block-character `sprts` wordmark for terminal pages: the pixel logo
-/// (`logo_dark_svg`, 13 polygons on a 10-unit grid) transliterated row
-/// for row — s is the notched block (`XX_`/`XXX`/`_XX`), p the bowl with
-/// its descender stem, r stem+flag, t the ascender with crossbar and
-/// foot, s again. Each 10-unit pixel is one 2-wide full block (terminal
-/// cells are ~2:1 tall, so `██` keeps pixels square); letters sit on
-/// 6-cell columns with a 2-cell gap. Five rows (ascender, three x-height
-/// rows, descender) by 38 columns, ragged right, never ANSI.
-///
-/// Legacy large variant: superseded by `text_home_banner_small` (same
-/// 13-polygon letterforms at one cell per pixel, ~23 columns). Kept —
-/// and still covered by tests below — as the reference transliteration;
-/// no page renders it anymore. HTML and JSON never see either banner.
-pub const text_home_banner: []const u8 =
-    \\                          ██
-    \\████    ██████  ██████  ██████  ████
-    \\██████  ██  ██  ██        ██    ██████
-    \\  ████  ██████  ██        ████    ████
-    \\        ██
-++ "\n";
-
 /// Compact `sprts` wordmark for terminal home pages: the same 13
-/// polygons as `text_home_banner`, one cell per 10-unit pixel instead of
-/// two — s stays the notched block (`██_`/`███`/`_██`), p the bowl with
+/// (`logo_dark_svg`, 13 polygons on a 10-unit grid) transliterated row
+/// for row at one cell per pixel — s stays the notched block (`██_`/`███`/`_██`), p the bowl with
 /// its descender stem, r stem+flag, t the ascender with crossbar and
 /// right foot, s again. Letters sit on 3-cell columns with a 2-cell gap:
 /// five rows (ascender, three x-height rows, descender) by ~23 columns,
@@ -201,22 +225,6 @@ pub const text_home_banner_small: []const u8 =
 ++ "\n";
 
 test "text homes show the block sprts wordmark above the heading" {
-    // The legacy large banner: 5 block rows, ragged within 40 cells,
-    // valid UTF-8, zero ANSI on its own. No page renders it anymore
-    // (see `text_home_banner_small`), but it stays as the reference
-    // transliteration.
-    var big_rows: usize = 0;
-    var big_lines = std.mem.splitScalar(u8, text_home_banner, '\n');
-    while (big_lines.next()) |line| {
-        if (line.len == 0) continue;
-        big_rows += 1;
-        try std.testing.expect(std.mem.indexOf(u8, line, "█") != null);
-        try std.testing.expect(table.textCells(line) <= 40);
-        try std.testing.expect(std.mem.indexOf(u8, line, "\x1b") == null);
-    }
-    try std.testing.expectEqual(@as(usize, 5), big_rows);
-    _ = try std.unicode.Utf8View.init(text_home_banner);
-
     // The compact banner itself: block rows, ragged within 26 cells,
     // at most 6 rows, valid UTF-8, zero ANSI on its own.
     var rows: usize = 0;
@@ -292,9 +300,9 @@ pub fn homeDay(allocator: std.mem.Allocator, color: bool, day: ?[]const u8) ![]u
     for (leagues.all) |league| {
         var cell: std.Io.Writer.Allocating = .init(allocator);
         defer cell.deinit();
-        try writeCell(&cell.writer, league.slug, 13, null, color);
+        try table.writeCell(&cell.writer, league.slug, 13, null, color);
         try cell.writer.writeByte(' ');
-        try writeCell(&cell.writer, league.name, 34, null, color);
+        try table.writeCell(&cell.writer, league.name, 34, null, color);
         const padded = try cell.toOwnedSlice();
         defer allocator.free(padded);
         try w.writeAll(std.mem.trimEnd(u8, padded, " "));
@@ -383,7 +391,7 @@ pub fn homeLive(
 /// header/footer — same per-game shape as `scoreOneLine`, across leagues.
 /// Idle leagues (no board or no games) emit nothing; with no games at all
 /// the body is a single `No games scheduled.` line.
-/// Each line carries the zone (`mlb 9/6 ET ...`) via `tz.labelFor`'s zone.
+/// Each line carries the zone (`mlb 09-06 ET ...`) via `tz.labelFor`'s zone.
 pub fn homeOneLineWithZone(
     allocator: std.mem.Allocator,
     boards: []const provider.LeagueResult,
@@ -422,7 +430,6 @@ pub fn homeOneLine(
 /// `homeSections`, the HTML linkifier) own links, spans, and section
 /// breathing and call those for composition, so text and HTML share
 /// every row string.
-
 fn gameIsLive(game: domain.Game) bool {
     return std.mem.eql(u8, game.state, "in");
 }
@@ -447,7 +454,7 @@ fn homeSections(
     // down the whole page: widest slug/abbreviation among leagues with
     // shown games (idle-league rows keep their own fixed cells). Floors
     // keep narrow days compact; caps bound exotic abbreviations.
-    const widths = view.homeColumnWidths(boards);
+    const widths = view.homeColumnWidths(provider.LeagueResult, boards);
     const slug_w = widths.slug_w;
     const abbr_w = widths.abbr_w;
     var separated = false;
@@ -464,7 +471,7 @@ fn homeSections(
                         try table.writeLine(w, "LIVE NOW", 50, "1;31", color);
                     }
                 }
-                try homeGameLine(allocator, w, result.league, game, color and !html, html, slug_w, abbr_w);
+                try homeGameLine(allocator, w, result.league, board.date, game, color and !html, html, slug_w, abbr_w);
             }
         }
     }
@@ -493,7 +500,7 @@ fn homeSections(
         }
         for (board.games) |game| {
             if (gameIsLive(game)) continue;
-            try homeGameLine(allocator, w, result.league, game, color and !html, html, slug_w, abbr_w);
+            try homeGameLine(allocator, w, result.league, board.date, game, color and !html, html, slug_w, abbr_w);
         }
         separated = true;
     }
@@ -525,9 +532,9 @@ fn homeSections(
         {
             var cell: std.Io.Writer.Allocating = .init(allocator);
             defer cell.deinit();
-            try writeCell(&cell.writer, result.league.slug, 13, null, false);
+            try table.writeCell(&cell.writer, result.league.slug, 13, null, false);
             try cell.writer.writeByte(' ');
-            try writeCell(&cell.writer, result.league.name, 34, null, false);
+            try table.writeCell(&cell.writer, result.league.name, 34, null, false);
             const padded = try cell.toOwnedSlice();
             defer allocator.free(padded);
             const trimmed = std.mem.trimEnd(u8, padded, " ");
@@ -553,7 +560,7 @@ fn writeHtmlCell(allocator: std.mem.Allocator, s: []const u8, css: ?[]const u8, 
     }
     var cell: std.Io.Writer.Allocating = .init(allocator);
     defer cell.deinit();
-    try writeCell(&cell.writer, s, default_inner_width - 2, null, false);
+    try table.writeCell(&cell.writer, s, default_inner_width - 2, null, false);
     const padded = try cell.toOwnedSlice();
     defer allocator.free(padded);
     try escapeCellInto(w, padded);
@@ -568,7 +575,7 @@ fn writeHtmlRow(allocator: std.mem.Allocator, s: []const u8, css: ?[]const u8, i
     _ = inner;
     var cell: std.Io.Writer.Allocating = .init(allocator);
     defer cell.deinit();
-    try writeCell(&cell.writer, s, default_inner_width - 2, null, false);
+    try table.writeCell(&cell.writer, s, default_inner_width - 2, null, false);
     const padded = try cell.toOwnedSlice();
     defer allocator.free(padded);
     const trimmed = std.mem.trimEnd(u8, padded, " ");
@@ -606,6 +613,7 @@ fn homeGameLine(
     allocator: std.mem.Allocator,
     w: *std.Io.Writer,
     league: *const leagues.League,
+    board_date: []const u8,
     game: domain.Game,
     color: bool,
     html: bool,
@@ -620,7 +628,7 @@ fn homeGameLine(
         // granular links. The live/upcoming color span wraps the
         // siblings (a span containing anchors is valid HTML). The
         // status word carries the live/upcoming color span.
-        const href = try std.fmt.allocPrint(allocator, "/{s}/{s}", .{ league.slug, game.id });
+        const href = try domain.gameHref(allocator, league.slug, board_date, game);
         defer allocator.free(href);
         try writeHtmlHomeGameLine(allocator, line, league, game, w, href);
         return;
@@ -660,7 +668,7 @@ fn writeLinkedGameCell(allocator: std.mem.Allocator, line: []const u8, league: *
     // the text and visible text matches the text renderer byte for byte.
     var cell: std.Io.Writer.Allocating = .init(allocator);
     defer cell.deinit();
-    try writeCell(&cell.writer, line, 50, null, false);
+    try table.writeCell(&cell.writer, line, 50, null, false);
     const padded = try cell.toOwnedSlice();
     defer allocator.free(padded);
     const trimmed = std.mem.trimEnd(u8, padded, " ");
@@ -717,24 +725,12 @@ fn homeFooter(w: *std.Io.Writer, host: []const u8, color: bool) !void {
     try colorize(w, "2", "Code: " ++ repo_url ++ "\n", color);
 }
 
-fn writeShortDate(w: *std.Io.Writer, date: []const u8) !void {
-    if (date.len >= 10 and date[4] == '-' and date[7] == '-') {
-        const m = date[5..7];
-        const d = date[8..10];
-        const mm = if (m[0] == '0') m[1..] else m;
-        const dd = if (d[0] == '0') d[1..] else d;
-        try w.print("{s}/{s}", .{ mm, dd });
-    } else {
-        try w.writeAll(date);
-    }
-}
-
 fn writeBoardGameOneLine(w: *std.Io.Writer, league_slug: []const u8, board_date: []const u8, game: domain.Game, color: bool, zone_tag: []const u8) !void {
     const code: ?[]const u8 = if (color) view.statusAnsi(game.state) else null;
     if (code) |c| try w.print("\x1b[{s}m", .{c});
     try w.writeAll(league_slug);
     try w.writeByte(' ');
-    try writeShortDate(w, board_date);
+    try w.writeAll(view.shortDate(board_date));
     try w.writeByte(' ');
     try w.writeAll(zone_tag);
     try w.writeByte(' ');
@@ -886,6 +882,11 @@ fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, board:
     var part_pos: usize = 0;
     var pending_rule = false;
     var first_row = true;
+    // Name-only games (no participants) link exactly one content row
+    // (the name); every later row in the block — the `TV:` line, the
+    // plain-text game pointer — escapes as plain text. Participant games
+    // consume rows positionally via `part_pos` instead.
+    var name_linked = false;
     var lines = std.mem.splitScalar(u8, body, '\n');
     var color_lines = std.mem.splitScalar(u8, color_body, '\n');
     while (lines.next()) |line| {
@@ -900,7 +901,7 @@ fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, board:
             try w.writeByte('\n');
             continue;
         }
-        if (isRuleLine(line)) {
+        if (table.isRuleLine(line)) {
             try escapeInto(w, line);
             try w.writeByte('\n');
             if (current != null and game_idx >= shown) {
@@ -932,8 +933,9 @@ fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, board:
                 const game = &board.games[game_idx];
                 current = game_idx;
                 part_pos = 0;
+                name_linked = false;
                 game_idx += 1;
-                try writeGameStatusRow(w, allocator, board.league, game, line, true);
+                try writeGameStatusRow(w, allocator, board.league, board.date, game, line, true);
                 continue;
             }
             // `+N more` trailer or the empty-schedule note.
@@ -944,11 +946,32 @@ fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, board:
         }
         if (current) |gi| {
             const game = &board.games[gi];
+            // TV broadcaster line (`TV: {network}`, emitted by
+            // `textWithZoneArt` after the art rows): plain escaped text,
+            // never a link. It always follows every participant row, so
+            // requiring the cursor (or the single name row) to be spent
+            // keeps a hostile `TV: ...` participant name linkable.
+            if (game.network != null and std.mem.startsWith(u8, line, "TV: ")) {
+                const spent = if (game.participants.len == 0) name_linked else part_pos >= game.participants.len;
+                if (spent) {
+                    try escapeInto(w, line);
+                    try w.writeByte('\n');
+                    continue;
+                }
+            }
             if (game.participants.len == 0) {
-                // Name-only game row: the name stands in for the game, so
-                // link it too but skip the anchor id — the status row
-                // above already owns `game-{id}`.
-                try writeGameStatusRow(w, allocator, board.league, game, line, false);
+                if (!name_linked) {
+                    // Name-only game row: the name stands in for the game,
+                    // so link it too but skip the anchor id — the status
+                    // row above already owns `game-{id}`.
+                    name_linked = true;
+                    try writeGameStatusRow(w, allocator, board.league, board.date, game, line, false);
+                    continue;
+                }
+                // Later rows in a name-only block (TV line, pointer)
+                // are plain text: the two links above already navigate.
+                try escapeInto(w, line);
+                try w.writeByte('\n');
                 continue;
             }
             if (isColorArtRow(line, game, part_pos)) {
@@ -964,31 +987,24 @@ fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, board:
     }
 }
 
-/// A separator rule is nothing but ─ cells: headings, statuses, and art
-/// never consist solely of them, so rows cannot be mistaken for rules.
-fn isRuleLine(line: []const u8) bool {
-    if (line.len == 0 or line.len % 3 != 0) return false;
-    var i: usize = 0;
-    while (i < line.len) : (i += 3) {
-        if (!std.mem.eql(u8, line[i..][0..3], "─")) return false;
-    }
-    return true;
-}
 /// Status (or name-only) row for one game: the trimmed line becomes the
-/// game link and carries the per-game anchor id. Made `with_id` so a
-/// caller can reuse the wrapper for rows that already live inside a
-/// linked context without duplicating ids. Padding never enters the
-/// anchor, so underlines stop at the text.
+/// game link and carries the per-game anchor id. The href is the human
+/// `/{league}/{date}/{slug}` (numeric legacy fallback inside), while the
+/// anchor id stays the numeric game id so fragment links never rot.
+/// Made `with_id` so a caller can reuse the wrapper for rows that already
+/// live inside a linked context without duplicating ids. Padding never
+/// enters the anchor, so underlines stop at the text.
 fn writeGameStatusRow(
     w: *std.Io.Writer,
     allocator: std.mem.Allocator,
     league_slug: []const u8,
+    board_date: []const u8,
     game: *const domain.Game,
     line: []const u8,
     with_id: bool,
 ) !void {
     const trimmed = std.mem.trimEnd(u8, line, " ");
-    const href = try std.fmt.allocPrint(allocator, "/{s}/{s}", .{ league_slug, game.id });
+    const href = try domain.gameHref(allocator, league_slug, board_date, game.*);
     defer allocator.free(href);
     try w.writeAll("<a href=\"");
     try escapeInto(w, href);
@@ -1142,7 +1158,7 @@ fn htmlEscapeByte(w: *std.Io.Writer, b: u8) !void {
 pub fn writeHtmlLine(w: *std.Io.Writer, allocator: std.mem.Allocator, s: []const u8, cols: usize, css: ?[]const u8, link: ?[]const u8) !void {
     var cell: std.Io.Writer.Allocating = .init(allocator);
     defer cell.deinit();
-    try writeCell(&cell.writer, s, cols, null, false);
+    try table.writeCell(&cell.writer, s, cols, null, false);
     const padded = try cell.toOwnedSlice();
     defer allocator.free(padded);
     const trimmed = std.mem.trimEnd(u8, padded, " ");
@@ -1169,7 +1185,7 @@ pub fn writeHtmlLine(w: *std.Io.Writer, allocator: std.mem.Allocator, s: []const
 pub fn writeHtmlH1(w: *std.Io.Writer, allocator: std.mem.Allocator, s: []const u8, cols: usize, css: ?[]const u8) !void {
     var cell: std.Io.Writer.Allocating = .init(allocator);
     defer cell.deinit();
-    try writeCell(&cell.writer, s, cols, null, false);
+    try table.writeCell(&cell.writer, s, cols, null, false);
     const padded = try cell.toOwnedSlice();
     defer allocator.free(padded);
     const trimmed = std.mem.trimEnd(u8, padded, " ");
@@ -1364,9 +1380,9 @@ pub fn homeHtmlDay(allocator: std.mem.Allocator, day: ?[]const u8) ![]u8 {
         defer allocator.free(href);
         var cell: std.Io.Writer.Allocating = .init(allocator);
         defer cell.deinit();
-        try writeCell(&cell.writer, league.slug, 13, null, false);
+        try table.writeCell(&cell.writer, league.slug, 13, null, false);
         try cell.writer.writeByte(' ');
-        try writeCell(&cell.writer, league.name, 34, null, false);
+        try table.writeCell(&cell.writer, league.name, 34, null, false);
         const padded = try cell.toOwnedSlice();
         defer allocator.free(padded);
         if (i == 0) try w.writeAll(h1_open);
@@ -1768,6 +1784,7 @@ test "HTML pages link and never carry ANSI" {
         .games = &.{
             .{
                 .id = "1",
+                .slug = "awy-hme",
                 .name = "Away at Home",
                 .starts_at = "2026-09-06T17:00Z",
                 .state = "post",
@@ -1786,9 +1803,9 @@ test "HTML pages link and never carry ANSI" {
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/api/v1/mlb?date=2026-09-06\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "Final &lt;OT&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
-    // Game and team links: status cell links the game (with anchor id),
-    // team abbrevs link their team pages.
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/1\" id=\"game-1\">") != null);
+    // Game and team links: status cell links the human game address
+    // (with the numeric anchor id), team abbrevs link their team pages.
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2026-09-06/awy-hme\" id=\"game-1\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/AWY\">AWY</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/HME\">HME</a>") != null);
     // Hostile status text stays escaped even inside a link (padding
@@ -2213,7 +2230,9 @@ test "scoreHtml skips the color twin when no team has color art" {
     const stripped_slice = try stripped.toOwnedSlice();
     defer std.testing.allocator.free(stripped_slice);
     try std.testing.expectEqualStrings(mono, stripped_slice);
-    // Fast-path page: no rgb spans, no escapes, same visible text.
+    // Fast-path page: no rgb spans, no escapes, same visible text. The
+    // fixture carries no stamped slug, so the status row keeps the legacy
+    // numeric href (fallback pin).
     const page = try scoreHtml(std.testing.allocator, board, null, null);
     defer std.testing.allocator.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "rgb(") == null);
@@ -2229,12 +2248,47 @@ test "scoreHtml narrow width keeps links and layout" {
     defer std.testing.allocator.free(page);
     // Width 40 clamps to the classic 52-wide box; height 2 shows two
     // games plus the `+1 more` trailer with no link.
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/1\" id=\"game-1\">") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2\" id=\"game-2\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2026-09-06/awy-hme\" id=\"game-1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2026-09-06/sec-thi\" id=\"game-2\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "id=\"game-3\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, page, "+1 more") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
     try expectVisiblePreText(page, board, 40, 2);
+}
+
+test "empty abbreviations emit no team link, text and HTML" {
+    // Name-only athletes (tennis): no abbreviation, so no team page to
+    // point at. The text pointer keeps the game link alone; the HTML
+    // linkifier keeps the game anchor alone. Never a bare `/atp/` href.
+    const board: domain.Scoreboard = .{
+        .league = "atp",
+        .league_name = "ATP",
+        .date = "2026-09-10",
+        .source = "test",
+        .games = &.{.{
+            .id = "182772",
+            .name = "US Open",
+            .starts_at = "2026-09-10T00:00Z",
+            .state = "post",
+            .status = "Final",
+            .participants = &.{
+                .{ .id = "3310", .name = "Botic Van De Zandschulp", .abbreviation = "", .score = "0", .winner = false },
+                .{ .id = "2375", .name = "Alexander Zverev", .abbreviation = "", .score = "3", .winner = true },
+            },
+        }},
+    };
+    const body = try text(std.testing.allocator, board, false, null, null);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "game: /atp/182772") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "team:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "team: /atp/") == null);
+    const page = try scoreHtml(std.testing.allocator, board, null, null);
+    defer std.testing.allocator.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/atp/182772\" id=\"game-182772\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "href=\"/atp/\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, null);
+    _ = try std.unicode.Utf8View.init(page);
 }
 
 test "page style is plaintext: no buttons, pre always scrolls" {
@@ -2449,6 +2503,7 @@ test "home groups live games, then today, then idle leagues" {
         .games = &.{
             .{
                 .id = "1",
+                .slug = "awy-hme",
                 .name = "Away at Home",
                 .starts_at = "2026-09-06T17:00Z",
                 .state = "in",
@@ -2563,7 +2618,7 @@ test "home groups live games, then today, then idle leagues" {
 
     const page = try homeHtmlLive(std.testing.allocator, "example.test", &results, "2026-09-06", false, false);
     defer std.testing.allocator.free(page);
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2026-09-06/awy-hme\">") != null);
     // Granular team spans inside the game link: each side links its team.
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/AWY\">AWY</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/HME\">HME</a>") != null);
@@ -2829,6 +2884,7 @@ fn testBoard() domain.Scoreboard {
         .games = &.{
             .{
                 .id = "1",
+                .slug = "awy-hme",
                 .name = "Away at Home",
                 .starts_at = "2026-09-06T17:00Z",
                 .state = "post",
@@ -2840,6 +2896,7 @@ fn testBoard() domain.Scoreboard {
             },
             .{
                 .id = "2",
+                .slug = "sec-thi",
                 .name = "Second at Third",
                 .starts_at = "2026-09-06T19:00Z",
                 .state = "pre",
@@ -2851,6 +2908,7 @@ fn testBoard() domain.Scoreboard {
             },
             .{
                 .id = "3",
+                .slug = "fou-fif",
                 .name = "Fourth at Fifth",
                 .starts_at = "2026-09-06T21:00Z",
                 .state = "pre",
@@ -2946,10 +3004,10 @@ test "home text heading and one-lines name the zone" {
     const one_sections = [_]provider.LeagueResult{.{ .league = mlb, .board = board }};
     const lines = try homeOneLineWithZone(std.testing.allocator, &one_sections, false, .et);
     defer std.testing.allocator.free(lines);
-    try std.testing.expect(std.mem.indexOf(u8, lines, "mlb 9/6 ET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "mlb 09-06 ET") != null);
     const utc_lines = try homeOneLineWithZone(std.testing.allocator, &one_sections, false, .utc);
     defer std.testing.allocator.free(utc_lines);
-    try std.testing.expect(std.mem.indexOf(u8, utc_lines, "mlb 9/6 UTC") != null);
+    try std.testing.expect(std.mem.indexOf(u8, utc_lines, "mlb 09-06 UTC") != null);
 }
 
 test "live home opens with prev/next date nav under the heading" {
@@ -3101,6 +3159,7 @@ test "home html game lines use sibling anchors, never nested" {
         .games = &.{
             .{
                 .id = "401816854",
+                .slug = "cle-bal",
                 .name = "Away at Home",
                 .starts_at = "2026-09-06T17:00Z",
                 .state = "in",
@@ -3140,7 +3199,7 @@ test "home html game lines use sibling anchors, never nested" {
     defer std.testing.allocator.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
     // Every game/team href from the nested layout is still present.
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/401816854\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2026-09-06/cle-bal\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/CLE\">CLE</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/BAL\">BAL</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/nba/2\">") != null);
@@ -3312,6 +3371,7 @@ fn artDuelBoard() domain.Scoreboard {
         .games = &.{
             .{
                 .id = "9",
+                .slug = "phi-nym",
                 .name = "PHI at NYM",
                 .starts_at = "2026-09-06T17:00Z",
                 .state = "post",
@@ -3341,7 +3401,7 @@ test "art off strips every mark, keeps layout minus the art rows" {
         defer arena.free(off);
         try expectArtOffLayout(off, on, cols);
         // Scores, names, and pointers survive verbatim.
-        for ([_][]const u8{ "Final", "PHI", "NYM", "5 ✓", "game: /mlb/9" }) |token| {
+        for ([_][]const u8{ "Final", "PHI", "NYM", "5 ✓", "game: /mlb/2026-09-06/phi-nym" }) |token| {
             try std.testing.expect(std.mem.indexOf(u8, off, token) != null);
         }
         // Colored art-off: marks skip (not just uncolor), still no braille.
@@ -3373,6 +3433,7 @@ test "art off drops stacked marks and their interior blanks too" {
         .games = &.{
             .{
                 .id = "7",
+                .slug = "event-1",
                 .name = "ATX at HOU",
                 .starts_at = "2026-09-06T17:00Z",
                 .state = "post",
@@ -3390,7 +3451,7 @@ test "art off drops stacked marks and their interior blanks too" {
     defer arena.free(off);
     try expectArtOffLayout(off, on, 52);
     try std.testing.expect(std.mem.indexOf(u8, off, "Austin FC") != null);
-    try std.testing.expect(std.mem.indexOf(u8, off, "game: /mls/7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, off, "game: /mls/2026-09-06/event-1") != null);
 }
 
 /// Visible-text twin of `expectVisiblePreText` for the art flag: the
@@ -3444,8 +3505,8 @@ test "art-off HTML carries no marks, no logo spans, same visible text" {
     // absence proves every mark row is gone (not merely unlinked).
     try std.testing.expect(std.mem.indexOf(u8, page, "rgb(") == null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
-    // Links survive: the game anchor and both team links still navigate.
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/9\" id=\"game-9\">") != null);
+    // Links survive: the human game anchor and both team links navigate.
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2026-09-06/phi-nym\" id=\"game-9\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/PHI\">PHI</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/NYM\">NYM</a>") != null);
     try expectVisiblePreTextArt(page, board, null, null, false);
@@ -3580,6 +3641,7 @@ test "dated home matches today render when every league played" {
         .games = &.{
             .{
                 .id = "1",
+                .slug = "awy-hme",
                 .name = "Away at Home",
                 .starts_at = "2025-09-10T17:00Z",
                 .state = "in",
@@ -3607,7 +3669,7 @@ test "dated home matches today render when every league played" {
     const today_html = try homeHtmlLive(arena, "example.test", &results, "2025-09-10", false, false);
     defer arena.free(today_html);
     try std.testing.expectEqualStrings(today_html, dated_html);
-    try std.testing.expect(std.mem.indexOf(u8, dated_html, "<a href=\"/mlb/1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dated_html, "<a href=\"/mlb/2025-09-10/awy-hme\">") != null);
     _ = try std.unicode.Utf8View.init(dated);
     _ = try std.unicode.Utf8View.init(dated_html);
 }
@@ -3626,6 +3688,7 @@ test "past scoreboard keeps records, winner colors, marks, and links" {
         .games = &.{
             .{
                 .id = "9",
+                .slug = "phi-nym",
                 .name = "PHI at NYM",
                 .starts_at = "2025-09-10T17:00Z",
                 .state = "post",
@@ -3649,7 +3712,7 @@ test "past scoreboard keeps records, winner colors, marks, and links" {
     _ = try std.unicode.Utf8View.init(colored);
     const page = try scoreHtml(arena, board, null, null);
     defer arena.free(page);
-    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/9\" id=\"game-9\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/2025-09-10/phi-nym\" id=\"game-9\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/PHI\">PHI</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb/NYM\">NYM</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
@@ -3732,4 +3795,145 @@ test "scoreboard hostile fixture keeps text and HTML visible text equal" {
         try std.testing.expectEqualStrings(t.?, clean);
     }
     _ = try std.unicode.Utf8View.init(page);
+}
+
+// Per-sport scoreboard VIEW parity: every league family shows everything
+// its board rows support — records on team rows, the TV broadcaster line
+// when the provider supplies one — in text AND HTML with identical
+// visible text. Inline fixtures only, never live ESPN. Provider gaps
+// (data absent upstream) are reported in the commit message, not faked:
+// soccer rows often carry no records, tennis/racing/MMA/golf rows carry
+// athlete names with no abbreviations or records, and no sport carries
+// win probabilities on `domain.Game` yet.
+fn familyScoreboard() domain.Scoreboard {
+    return .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "9",
+                .name = "PHI at NYM",
+                .starts_at = "2026-09-06T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .network = "ESPN & <Deportes>",
+                .participants = &.{
+                    .{ .id = "1", .name = "Philadelphia Phillies", .abbreviation = "PHI", .score = "5", .winner = true, .record = "83-61" },
+                    .{ .id = "2", .name = "New York Mets", .abbreviation = "NYM", .score = "3", .winner = false, .record = "74-70" },
+                },
+            },
+            .{
+                .id = "10",
+                .name = "Contender Series",
+                .starts_at = "2026-09-06T23:00Z",
+                .state = "pre",
+                .status = "9/8 - 7:00 PM EDT",
+                .network = "PPV",
+                .participants = &.{
+                    .{ .id = "x", .name = "Colton Loud", .abbreviation = "", .score = "", .winner = false },
+                    .{ .id = "y", .name = "Christian Natividad", .abbreviation = "", .score = "", .winner = false },
+                },
+            },
+            .{
+                .id = "11",
+                .name = "Rain-delayed <showcase> & friends",
+                .starts_at = "2026-09-06T19:00Z",
+                .state = "pre",
+                .status = "Scheduled",
+                .network = "ESPN+",
+                .participants = &.{},
+            },
+        },
+    };
+}
+
+test "family scoreboard renders records and TV lines in text and HTML" {
+    const arena = std.testing.allocator;
+    const board = familyScoreboard();
+    const body = try text(arena, board, false, null, null);
+    defer arena.free(body);
+    // Team rows carry records; every game with a broadcaster gets a TV line.
+    for ([_][]const u8{ "Final", "(83-61)", "(74-70)", "TV: ESPN & <Deportes>", "TV: PPV", "TV: ESPN+", "Colton Loud", "Rain-delayed <showcase> & friends" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, body, "\x1b[") == null);
+    _ = try std.unicode.Utf8View.init(body);
+    try expectNoBrokenLines(body, 52);
+    // HTML escapes the hostile broadcaster; visible text matches byte for byte.
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "TV: ESPN &amp; &lt;Deportes&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "TV: ESPN & <Deportes>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<Deportes>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, null);
+    _ = try std.unicode.Utf8View.init(page);
+}
+
+test "family scoreboard without networks skips every TV line" {
+    const arena = std.testing.allocator;
+    var board = familyScoreboard();
+    var games = [_]domain.Game{ board.games[0], board.games[1], board.games[2] };
+    games[0].network = null;
+    games[1].network = null;
+    games[2].network = null;
+    board.games = &games;
+    const body = try text(arena, board, false, null, null);
+    defer arena.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "TV:") == null);
+    // Records still render: the TV skip drops one line, nothing else.
+    try std.testing.expect(std.mem.indexOf(u8, body, "(83-61)") != null);
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    try expectVisiblePreText(page, board, null, null);
+}
+
+test "family scoreboard per-league boards keep TV parity" {
+    // One duel per league family through the same text/HTML contract:
+    // football, basketball, hockey, soccer, tennis, racing, MMA, golf.
+    const arena = std.testing.allocator;
+    const families = [_]struct { slug: []const u8, name: []const u8, away: domain.Participant, home: domain.Participant, network: ?[]const u8 }{
+        .{ .slug = "nfl", .name = "NFL", .away = .{ .id = "a", .name = "Kansas City Chiefs", .abbreviation = "KC", .score = "27", .winner = true, .record = "11-3" }, .home = .{ .id = "h", .name = "Philadelphia Eagles", .abbreviation = "PHI", .score = "24", .winner = false, .record = "10-4" }, .network = "FOX" },
+        .{ .slug = "nba", .name = "NBA", .away = .{ .id = "a", .name = "Boston Celtics", .abbreviation = "BOS", .score = "112", .winner = true, .record = "45-20" }, .home = .{ .id = "h", .name = "Los Angeles Lakers", .abbreviation = "LAL", .score = "108", .winner = false, .record = "40-25" }, .network = "TNT" },
+        .{ .slug = "nhl", .name = "NHL", .away = .{ .id = "a", .name = "Boston Bruins", .abbreviation = "BOS", .score = "4", .winner = true, .record = "38-14-9" }, .home = .{ .id = "h", .name = "Buffalo Sabres", .abbreviation = "BUF", .score = "3", .winner = false, .record = "30-25-6" }, .network = "ESPN+" },
+        .{ .slug = "epl", .name = "Premier League", .away = .{ .id = "a", .name = "Arsenal", .abbreviation = "ARS", .score = "2", .winner = true }, .home = .{ .id = "h", .name = "Chelsea", .abbreviation = "CHE", .score = "1", .winner = false }, .network = "NBC" },
+        .{ .slug = "atp", .name = "ATP", .away = .{ .id = "a", .name = "Carlos Alcaraz", .abbreviation = "", .score = "2", .winner = true }, .home = .{ .id = "h", .name = "Jannik Sinner", .abbreviation = "", .score = "1", .winner = false }, .network = "ESPN2" },
+        .{ .slug = "f1", .name = "Formula 1", .away = .{ .id = "a", .name = "Max Verstappen", .abbreviation = "", .score = "1st", .winner = true }, .home = .{ .id = "h", .name = "Lando Norris", .abbreviation = "", .score = "2nd", .winner = false }, .network = "ESPN" },
+        .{ .slug = "ufc", .name = "UFC", .away = .{ .id = "a", .name = "Islam Makhachev", .abbreviation = "", .score = "W", .winner = true }, .home = .{ .id = "h", .name = "Arman Tsarukyan", .abbreviation = "", .score = "L", .winner = false }, .network = "PPV" },
+        .{ .slug = "pga", .name = "PGA Tour", .away = .{ .id = "a", .name = "Scottie Scheffler", .abbreviation = "", .score = "-12", .winner = true }, .home = .{ .id = "h", .name = "Rory McIlroy", .abbreviation = "", .score = "-10", .winner = false }, .network = "CBS" },
+    };
+    for (families) |family| {
+        const board: domain.Scoreboard = .{
+            .league = family.slug,
+            .league_name = family.name,
+            .date = "2026-09-06",
+            .source = "test",
+            .games = &.{
+                .{
+                    .id = "1",
+                    .name = "Away at Home",
+                    .starts_at = "2026-09-06T17:00Z",
+                    .state = "post",
+                    .status = "Final",
+                    .network = family.network,
+                    .participants = &.{ family.away, family.home },
+                },
+            },
+        };
+        const body = try text(arena, board, false, null, null);
+        defer arena.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, family.away.name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, family.home.name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "TV: ") != null);
+        if (family.away.record) |record| {
+            try std.testing.expect(std.mem.indexOf(u8, body, record) != null);
+        }
+        _ = try std.unicode.Utf8View.init(body);
+        const page = try scoreHtml(arena, board, null, null);
+        defer arena.free(page);
+        try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+        try expectVisiblePreText(page, board, null, null);
+    }
 }

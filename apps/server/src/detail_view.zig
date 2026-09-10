@@ -49,7 +49,16 @@ pub fn renderText(allocator: std.mem.Allocator, game: detail.GameDetail, color: 
     try table.writeLine(w, heading, cols, "2", color);
     const status = try tz.normalizeEastern(allocator, game.status);
     defer allocator.free(status);
-    try table.writeLine(w, status, cols, statusColor(game.state), color);
+    try table.writeLine(w, status, cols, vd.statusAnsi(game.state), color);
+    // TV broadcaster the provider copied from the scoreboard row (same
+    // ESPN payload, no extra fetch): one `TV:` line under the status,
+    // skipped when the provider supplies none. The HTML path below
+    // emits the same string, so visible text stays identical.
+    if (game.network) |network| {
+        const tv_line = try std.fmt.allocPrint(allocator, "TV: {s}", .{network});
+        defer allocator.free(tv_line);
+        try table.writeLine(w, tv_line, cols, null, color);
+    }
     const psec = try vd.participantSection(allocator, game.participants, cols);
     defer vd.freeSection(allocator, psec);
     for (psec.rows, game.participants) |line, entry| {
@@ -217,7 +226,12 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
     defer allocator.free(status_href);
     const status = try tz.normalizeEastern(allocator, game.status);
     defer allocator.free(status);
-    try render.writeHtmlLine(w, allocator, status, cols, stateClass(game.state), status_href);
+    try render.writeHtmlLine(w, allocator, status, cols, vd.statusCssClass(game.state), status_href);
+    if (game.network) |network| {
+        const tv_line = try std.fmt.allocPrint(allocator, "TV: {s}", .{network});
+        defer allocator.free(tv_line);
+        try render.writeHtmlLine(w, allocator, tv_line, cols, null, null);
+    }
     const psec = try vd.participantSection(allocator, game.participants, cols);
     defer vd.freeSection(allocator, psec);
     for (psec.rows, game.participants) |line, entry| {
@@ -346,19 +360,6 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
     return out.toOwnedSlice();
 }
 
-/// CSS class matching the ANSI role for a game state.
-fn stateClass(state: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, state, "in")) return "live";
-    if (std.mem.eql(u8, state, "pre")) return "upcoming";
-    return null;
-}
-
-fn statusColor(state: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, state, "in")) return "1;31";
-    if (std.mem.eql(u8, state, "pre")) return "33";
-    return null;
-}
-
 fn hasProbables(game: detail.GameDetail) bool {
     for (game.participants) |entry| if (entry.probable != null) return true;
     return false;
@@ -367,6 +368,7 @@ fn hasProbables(game: detail.GameDetail) bool {
 fn testDetail() detail.GameDetail {
     return .{
         .id = "401816828",
+        .slug = "atl-phi",
         .league = "mlb",
         .league_name = "MLB",
         .date = "2026-09-06",
@@ -563,8 +565,12 @@ test "detail json validates and carries the schema marker" {
     const output = try json(arena, testDetail());
     try std.testing.expect(std.mem.indexOf(u8, output, "\"schema_version\": \"1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "401816828") != null);
+    // Additive slug: the human id rides next to the numeric one, which
+    // stays the resolution address.
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"slug\": \"atl-phi\"") != null);
     const parsed = try std.json.parseFromSliceLeaky(detail.GameDetail, arena, output, .{});
     try std.testing.expectEqualStrings("401816828", parsed.id);
+    try std.testing.expectEqualStrings("atl-phi", parsed.slug);
     try std.testing.expectEqual(@as(usize, 2), parsed.participants.len);
     try std.testing.expectEqualStrings("Citizens Bank Park", parsed.venue.?);
 }
@@ -661,7 +667,7 @@ pub fn renderTextOneLine(arena: std.mem.Allocator, game: detail.GameDetail, colo
 // cross-module import would couple the two owners). Adapted: detail has
 // no game `.name`, so non-duels list abbrevs.
 fn writeDetailOneLine(w: *std.Io.Writer, arena: std.mem.Allocator, game: detail.GameDetail, color: bool) !void {
-    if (color) try w.print("\x1b[{s}m", .{oneLineStateColor(game.state)});
+    if (color) try w.print("\x1b[{s}m", .{vd.statusAnsi(game.state) orelse "2"});
     try w.writeAll(game.state);
     if (color) try w.writeAll("\x1b[0m");
     try w.writeByte(' ');
@@ -697,13 +703,6 @@ fn writeDetailOneLine(w: *std.Io.Writer, arena: std.mem.Allocator, game: detail.
         if (won) try w.writeAll(" ✓");
     }
     try w.writeByte('\n');
-}
-
-// one-line: state palette duplicated from `help.stateColor` (see above).
-fn oneLineStateColor(state: []const u8) []const u8 {
-    if (std.mem.eql(u8, state, "in")) return "1;31";
-    if (std.mem.eql(u8, state, "pre")) return "33";
-    return "2";
 }
 
 // one-line: dim-heading colorizer (same shape as `help.colorize`).
@@ -1297,25 +1296,6 @@ fn expectRowInBoth(text: []const u8, seen: []const u8, row: []const u8, cols: us
     try std.testing.expect(containsLine(seen, visible));
 }
 
-/// Visible text of a detail page: the `<pre>` block with tags stripped
-/// and entities unescaped, line for line.
-fn visiblePre(arena: std.mem.Allocator, page: []const u8) ![]u8 {
-    const pre_open = std.mem.indexOf(u8, page, "<pre") orelse return error.TestUnexpectedResult;
-    const pre_gt = std.mem.indexOfScalarPos(u8, page, pre_open, '>') orelse return error.TestUnexpectedResult;
-    const pre_close = std.mem.indexOf(u8, page, "</pre>") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(pre_gt < pre_close);
-    var visible: std.Io.Writer.Allocating = .init(arena);
-    errdefer visible.deinit();
-    var raw = std.mem.splitScalar(u8, page[pre_gt + 1 .. pre_close], '\n');
-    while (raw.next()) |line| {
-        const clean = try vd.stripHtmlVisible(arena, line);
-        defer arena.free(clean);
-        try visible.writer.writeAll(clean);
-        try visible.writer.writeByte('\n');
-    }
-    return visible.toOwnedSlice();
-}
-
 test "hostile detail sections read identically in text and HTML" {
     const arena = std.testing.allocator;
     const game = hostileDetail();
@@ -1330,7 +1310,7 @@ test "hostile detail sections read identically in text and HTML" {
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b") == null);
     // Visible HTML: the `<pre>` block with tags stripped and entities
     // unescaped, line for line.
-    const seen = try visiblePre(arena, page);
+    const seen = try vd.expectVisibleParity(arena, page);
     defer arena.free(seen);
     // Every shared-composer row lands verbatim in both surfaces.
     const psec = try vd.participantSection(arena, game.participants, cols);
@@ -1366,7 +1346,7 @@ test "hostile detail sections read identically in text and HTML" {
     const page2 = try detailHtml(arena, plain, null, null);
     defer arena.free(page2);
     _ = try std.unicode.Utf8View.init(text2);
-    const seen2 = try visiblePre(arena, page2);
+    const seen2 = try vd.expectVisibleParity(arena, page2);
     defer arena.free(seen2);
     const leaders = try vd.leadersSection(arena, game.leaders, game.participants, cols);
     defer vd.freeLeadersSection(arena, leaders);
@@ -1386,4 +1366,785 @@ test "hostile detail sections read identically in text and HTML" {
     try std.testing.expect(std.mem.indexOf(u8, seen, "\x1b[31m") == null);
     try std.testing.expect(std.mem.indexOf(u8, seen, "&amp;") == null);
     try std.testing.expect(std.mem.indexOf(u8, seen, "&lt;") == null);
+}
+
+// Per-sport VIEW parity: every league family renders everything its data
+// supports. Each fixture below exercises the fields `core.detail` carries
+// for that sport (linescores/periods, records, leaders, lineups,
+// decisions, situations, venues, attendance, series, network) and asserts
+// each renders in text AND HTML with identical visible text. Inline
+// fixtures only, never live ESPN. Provider gaps (data absent upstream)
+// are reported in the commit message, not faked here: tennis/golf/racing
+// carry no linescores/records/leaders upstream, MMA carries no W/L/SV
+// decisions, non-baseball sports carry no batting lineups or ball-strike
+// situations, and no sport carries win probabilities in `core.*` yet.
+fn familyMlb() detail.GameDetail {
+    return .{
+        .id = "401816828",
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "Citizens Bank Park",
+        .attendance = 42793,
+        .series = "ATL leads 2-1 (game 3 of 4)",
+        .network = "ESPN & <Deportes>",
+        .participants = &.{
+            .{
+                .id = "15",
+                .name = "Atlanta Braves",
+                .abbreviation = "ATL",
+                .score = "5",
+                .winner = true,
+                .home_away = "away",
+                .lines = &.{ .{ .period = 1, .display = "0" }, .{ .period = 9, .display = "1" } },
+                .hits = "10",
+                .errors = "1",
+                .record = "85-58",
+                .probable = "Tyler Mahle",
+            },
+            .{
+                .id = "22",
+                .name = "Philadelphia Phillies",
+                .abbreviation = "PHI",
+                .score = "4",
+                .winner = false,
+                .home_away = "home",
+                .lines = &.{ .{ .period = 1, .display = "2" }, .{ .period = 9, .display = "0" } },
+                .hits = "7",
+                .errors = "0",
+                .record = "80-63",
+                .probable = "Aaron Nola",
+            },
+        },
+        .decisions = &.{
+            .{ .outcome = "W", .name = "Dylan Lee" },
+            .{ .outcome = "L", .name = "Jhoan Duran" },
+            .{ .outcome = "SV", .name = "Raisel Iglesias" },
+        },
+        .scoring_plays = &.{
+            .{ .period = "9th Inning", .text = "Riley tripled to center, Albies scored.", .away_score = "5", .home_score = "4" },
+        },
+        .leaders = &.{"ATL H-AB 10-35"},
+        .lineups = &.{
+            .{
+                .team = "ATL",
+                .total = "10-35",
+                .entries = &.{.{ .order = 1, .position = "RF", .name = "Ronald Acuna Jr.", .hitting = "2-3" }},
+            },
+        },
+        .team_stats = &.{"ATL At Bats 35"},
+    };
+}
+
+fn familyNfl() detail.GameDetail {
+    return .{
+        .id = "401772958",
+        .league = "nfl",
+        .league_name = "NFL",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "Lincoln Financial Field",
+        .attendance = 69596,
+        .network = "FOX",
+        .participants = &.{
+            .{
+                .id = "12",
+                .name = "Kansas City Chiefs",
+                .abbreviation = "KC",
+                .score = "27",
+                .winner = true,
+                .home_away = "away",
+                .lines = &.{
+                    .{ .period = 1, .display = "7" },
+                    .{ .period = 2, .display = "10" },
+                    .{ .period = 3, .display = "3" },
+                    .{ .period = 4, .display = "7" },
+                },
+                .record = "11-3",
+            },
+            .{
+                .id = "22",
+                .name = "Philadelphia Eagles",
+                .abbreviation = "PHI",
+                .score = "24",
+                .winner = false,
+                .home_away = "home",
+                .lines = &.{
+                    .{ .period = 1, .display = "3" },
+                    .{ .period = 2, .display = "7" },
+                    .{ .period = 3, .display = "7" },
+                    .{ .period = 4, .display = "7" },
+                },
+                .record = "10-4",
+            },
+        },
+        .scoring_plays = &.{
+            .{ .period = "Q4", .text = "Jalen Hurts 1 Yd run (Jake Elliott Kick)", .away_score = "27", .home_score = "24" },
+        },
+        .leaders = &.{ "KC Passing 320 YDS", "Jalen Hurts 25/34, 280 YDS" },
+        .team_stats = &.{"KC Total Yards 410"},
+    };
+}
+
+fn familyNba() detail.GameDetail {
+    return .{
+        .id = "401584672",
+        .league = "nba",
+        .league_name = "NBA",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "TD Garden",
+        .attendance = 19156,
+        .network = "TNT",
+        .participants = &.{
+            .{
+                .id = "2",
+                .name = "Boston Celtics",
+                .abbreviation = "BOS",
+                .score = "112",
+                .winner = true,
+                .home_away = "away",
+                .lines = &.{
+                    .{ .period = 1, .display = "28" },
+                    .{ .period = 2, .display = "25" },
+                    .{ .period = 3, .display = "30" },
+                    .{ .period = 4, .display = "29" },
+                },
+                .record = "45-20",
+            },
+            .{
+                .id = "14",
+                .name = "Los Angeles Lakers",
+                .abbreviation = "LAL",
+                .score = "108",
+                .winner = false,
+                .home_away = "home",
+                .lines = &.{
+                    .{ .period = 1, .display = "27" },
+                    .{ .period = 2, .display = "26" },
+                    .{ .period = 3, .display = "28" },
+                    .{ .period = 4, .display = "27" },
+                },
+                .record = "40-25",
+            },
+        },
+        .scoring_plays = &.{
+            .{ .period = "Q4", .text = "Jayson Tatum 26-foot three point shot.", .away_score = "112", .home_score = "108" },
+        },
+        .leaders = &.{ "BOS PTS 112", "Jayson Tatum 34 PTS" },
+    };
+}
+
+fn familyNhl() detail.GameDetail {
+    return .{
+        .id = "401789012",
+        .league = "nhl",
+        .league_name = "NHL",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final/OT",
+        .venue = "TD Garden",
+        .attendance = 17850,
+        .network = "ESPN+",
+        .participants = &.{
+            .{
+                .id = "6",
+                .name = "Boston Bruins",
+                .abbreviation = "BOS",
+                .score = "4",
+                .winner = true,
+                .home_away = "home",
+                .lines = &.{
+                    .{ .period = 1, .display = "1" },
+                    .{ .period = 2, .display = "2" },
+                    .{ .period = 3, .display = "0" },
+                    .{ .period = 4, .display = "1" },
+                },
+                .record = "38-14-9",
+            },
+            .{
+                .id = "7",
+                .name = "Buffalo Sabres",
+                .abbreviation = "BUF",
+                .score = "3",
+                .winner = false,
+                .home_away = "away",
+                .lines = &.{
+                    .{ .period = 1, .display = "1" },
+                    .{ .period = 2, .display = "1" },
+                    .{ .period = 3, .display = "1" },
+                    .{ .period = 4, .display = "0" },
+                },
+                .record = "30-25-6",
+            },
+        },
+        .scoring_plays = &.{
+            .{ .period = "OT", .text = "David Pastrnak wrist shot, assisted by Brad Marchand.", .away_score = "3", .home_score = "4" },
+        },
+        .leaders = &.{ "BOS Shots 34", "David Pastrnak 2 G" },
+    };
+}
+
+fn familySoccer() detail.GameDetail {
+    return .{
+        .id = "784123",
+        .league = "epl",
+        .league_name = "Premier League",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Full Time",
+        .venue = "Emirates Stadium",
+        .attendance = 60704,
+        .network = "NBC",
+        .participants = &.{
+            .{
+                .id = "110",
+                .name = "Arsenal",
+                .abbreviation = "ARS",
+                .score = "2",
+                .winner = true,
+                .home_away = "home",
+                .record = "18-3-5",
+            },
+            .{
+                .id = "83",
+                .name = "Chelsea",
+                .abbreviation = "CHE",
+                .score = "1",
+                .winner = false,
+                .home_away = "away",
+                .record = "14-6-6",
+            },
+        },
+        .scoring_plays = &.{
+            .{ .period = "78'", .text = "Bukayo Saka right footed shot from the centre of the box.", .away_score = "1", .home_score = "2" },
+        },
+        .leaders = &.{ "ARS Shots 14", "Bukayo Saka 1 G" },
+        .team_stats = &.{"ARS Possession 58"},
+    };
+}
+
+fn familyTennis() detail.GameDetail {
+    // Tennis carries athletes (no abbreviations), a venue, and a
+    // broadcaster; linescores/records/leaders are absent upstream, so
+    // the view renders the duel rows plus venue/network with no grid.
+    return .{
+        .id = "atp-9",
+        .league = "atp",
+        .league_name = "ATP",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "Arthur Ashe Stadium",
+        .network = "ESPN2",
+        .participants = &.{
+            .{ .id = "p1", .name = "Carlos Alcaraz", .abbreviation = "", .score = "2", .winner = true },
+            .{ .id = "p2", .name = "Jannik Sinner", .abbreviation = "", .score = "1", .winner = false },
+        },
+    };
+}
+
+fn familyRacing() detail.GameDetail {
+    // F1 carries the starting-driver field as athlete rows plus the
+    // circuit venue; no linescores, records, or leaders upstream.
+    return .{
+        .id = "f1-12",
+        .league = "f1",
+        .league_name = "Formula 1",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "Monza Circuit",
+        .attendance = 93900,
+        .network = "ESPN",
+        .participants = &.{
+            .{ .id = "d1", .name = "Max Verstappen", .abbreviation = "", .score = "1st", .winner = true },
+            .{ .id = "d2", .name = "Lando Norris", .abbreviation = "", .score = "2nd", .winner = false },
+        },
+    };
+}
+
+fn familyMma() detail.GameDetail {
+    // UFC carries the bout as athlete rows plus venue/broadcaster; no
+    // linescores, W/L/SV decisions, or batting lineups upstream.
+    return .{
+        .id = "ufc-7",
+        .league = "ufc",
+        .league_name = "UFC",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "T-Mobile Arena",
+        .attendance = 19600,
+        .network = "PPV",
+        .participants = &.{
+            .{ .id = "f1", .name = "Islam Makhachev", .abbreviation = "", .score = "W", .winner = true },
+            .{ .id = "f2", .name = "Arman Tsarukyan", .abbreviation = "", .score = "L", .winner = false },
+        },
+        .leaders = &.{"Fight of the Night: Main Event"},
+    };
+}
+
+fn familyGolf() detail.GameDetail {
+    // PGA carries the leaderboard as athlete rows plus the course venue;
+    // no linescores, records, or leaders upstream.
+    return .{
+        .id = "pga-4",
+        .league = "pga",
+        .league_name = "PGA Tour",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "Augusta National Golf Club",
+        .network = "CBS",
+        .participants = &.{
+            .{ .id = "g1", .name = "Scottie Scheffler", .abbreviation = "", .score = "-12", .winner = true },
+            .{ .id = "g2", .name = "Rory McIlroy", .abbreviation = "", .score = "-10", .winner = false },
+        },
+    };
+}
+
+fn familyLiveBaseball() detail.GameDetail {
+    // Live chip: ball-strike situation plus last play wrap under the
+    // network line; decisions stay absent mid-game.
+    var game = familyMlb();
+    game.state = "in";
+    game.status = "Top 7th";
+    game.decisions = &.{};
+    game.situation = .{
+        .balls = 2,
+        .strikes = 1,
+        .outs = 1,
+        .runners = &.{"1st"},
+        .batter = "Ronald Acuna Jr.",
+        .pitcher = "Aaron Nola",
+        .last_play = "Ball 3 outside.",
+    };
+    return game;
+}
+
+/// Per-row parity for one family fixture, replaying the real emitters:
+/// rows the text page writes raw (participants, scoring plays, leaders,
+/// lineups, team stats) must land verbatim in text and fitted in HTML;
+/// rows the text page fits through `writeLine` (heading, status, TV,
+/// venue, grid, chip, decisions, headings, series) must match fitted on
+/// both sides. Follows the hostile-fixture contract above (`expectRowInBoth`);
+/// whole-page byte equality cannot hold where `table.fit` truncates on
+/// byte length for multibyte rows, so each surface is compared against
+/// what its own emitter produces from the same composed string.
+fn expectDetailParity(game: detail.GameDetail) !void {
+    const arena = std.testing.allocator;
+    const cols: usize = 52;
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    const page = try detailHtml(arena, game, null, null);
+    defer arena.free(page);
+    _ = try std.unicode.Utf8View.init(body);
+    _ = try std.unicode.Utf8View.init(page);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\x1b[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    const seen = try vd.expectVisibleParity(arena, page);
+    defer arena.free(seen);
+    // Heading + status + TV: fitted on both sides.
+    const zone_tag = try tz.zoneTag(arena, .et);
+    defer arena.free(zone_tag);
+    const heading = try std.fmt.allocPrint(arena, "{s}  {s} {s}", .{ game.league_name, game.date, zone_tag });
+    defer arena.free(heading);
+    try expectRowInBoth(body, seen, heading, cols, false);
+    const status = try tz.normalizeEastern(arena, game.status);
+    defer arena.free(status);
+    try expectRowInBoth(body, seen, status, cols, false);
+    if (game.network) |network| {
+        const tv_line = try std.fmt.allocPrint(arena, "TV: {s}", .{network});
+        defer arena.free(tv_line);
+        try expectRowInBoth(body, seen, tv_line, cols, false);
+    }
+    // Participants: raw in text, fitted in HTML.
+    const psec = try vd.participantSection(arena, game.participants, cols);
+    defer vd.freeSection(arena, psec);
+    for (psec.rows) |row| try expectRowInBoth(body, seen, row, cols, true);
+    // Venue / attendance: fitted.
+    if (game.venue) |venue| {
+        if (game.attendance) |crowd| {
+            if (crowd != 0) {
+                const line = try std.fmt.allocPrint(arena, "{s} ({d})", .{ venue, crowd });
+                defer arena.free(line);
+                try expectRowInBoth(body, seen, line, cols, false);
+            } else {
+                try expectRowInBoth(body, seen, venue, cols, false);
+            }
+        } else {
+            try expectRowInBoth(body, seen, venue, cols, false);
+        }
+    } else if (game.attendance) |crowd| {
+        if (crowd != 0) {
+            const line = try std.fmt.allocPrint(arena, "Attendance {d}", .{crowd});
+            defer arena.free(line);
+            try expectRowInBoth(body, seen, line, cols, false);
+        }
+    }
+    // Linescore grid: fitted.
+    if (vd.maxPeriod(game) > 0) {
+        const grid = try vd.lineScoreSection(arena, game);
+        defer vd.freeSection(arena, grid);
+        for (grid.rows) |row| try expectRowInBoth(body, seen, row, cols, false);
+    }
+    // Situation chip + last play: wrapped, fitted.
+    if (game.situation) |situation| {
+        const chip = try vd.situationText(arena, situation);
+        defer arena.free(chip);
+        const chip_lines = try table.wrapLines(arena, chip, cols);
+        defer vd.freeLines(arena, chip_lines);
+        for (chip_lines) |row| try expectRowInBoth(body, seen, row, cols, false);
+        if (situation.last_play) |last| {
+            const play_lines = try table.wrapLines(arena, last, cols);
+            defer vd.freeLines(arena, play_lines);
+            for (play_lines) |row| try expectRowInBoth(body, seen, row, cols, false);
+        }
+    }
+    // Decisions + probables: fitted.
+    for (game.decisions) |decision| {
+        const line = try std.fmt.allocPrint(arena, "{s}: {s}", .{ decision.outcome, decision.name });
+        defer arena.free(line);
+        try expectRowInBoth(body, seen, line, cols, false);
+    }
+    for (game.participants) |entry| {
+        if (entry.probable) |starter| {
+            const line = try std.fmt.allocPrint(arena, "SP {s}: {s}", .{ entry.abbreviation, starter });
+            defer arena.free(line);
+            try expectRowInBoth(body, seen, line, cols, false);
+        }
+    }
+    // Scoring plays: heading fitted, rows raw.
+    if (game.scoring_plays.len > 0) {
+        const scoring = try vd.scoringSection(arena, game.scoring_plays, cols);
+        defer vd.freeSection(arena, scoring);
+        try expectRowInBoth(body, seen, scoring.heading.?, cols, false);
+        for (scoring.rows) |row| try expectRowInBoth(body, seen, row, cols, true);
+    }
+    // Lineups replace leaders: headings fitted, rows raw either way.
+    if (game.lineups.len > 0) {
+        try expectRowInBoth(body, seen, "Lineups", cols, false);
+        for (game.lineups) |side| {
+            const side_sec = try vd.lineupSection(arena, side, cols);
+            defer vd.freeSection(arena, side_sec);
+            try expectRowInBoth(body, seen, side_sec.heading.?, cols, false);
+            for (side_sec.rows) |row| try expectRowInBoth(body, seen, row, cols, true);
+        }
+    } else if (game.leaders.len > 0) {
+        const leaders = try vd.leadersSection(arena, game.leaders[0..@min(game.leaders.len, 8)], game.participants, cols);
+        defer vd.freeLeadersSection(arena, leaders);
+        try expectRowInBoth(body, seen, leaders.heading, cols, false);
+        for (leaders.block.lines, leaders.block.is_header) |row, header| try expectRowInBoth(body, seen, row, cols, !header);
+    }
+    // Series: fitted.
+    if (game.series) |series| {
+        const series_line = try std.fmt.allocPrint(arena, "Series: {s}", .{series});
+        defer arena.free(series_line);
+        try expectRowInBoth(body, seen, series_line, cols, false);
+    }
+    // Team stats: heading fitted, rows raw.
+    if (game.team_stats.len > 0) {
+        const tstats = try vd.teamStatsSection(arena, game.team_stats[0..@min(game.team_stats.len, 8)], cols);
+        defer vd.freeSection(arena, tstats);
+        try expectRowInBoth(body, seen, tstats.heading.?, cols, false);
+        for (tstats.rows) |row| try expectRowInBoth(body, seen, row, cols, true);
+    }
+}
+
+test "family mlb renders every supported section in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyMlb();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final", "TV: ESPN", "Citizens Bank Park (42793)", "R   H   E", "85-58", "80-63", "W: Dylan Lee", "SV: Raisel Iglesias", "SP PHI: Aaron Nola", "Scoring plays", "Riley tripled", "Lineups", "Ronald Acuna Jr.", "Team stats", "ATL At Bats", "Series: ATL leads" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    // Hostile broadcaster escapes in HTML, visible text keeps the raw `&<>`.
+    const page = try detailHtml(arena, game, null, null);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "TV: ESPN &amp; &lt;Deportes&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<Deportes>") == null);
+    try expectDetailParity(game);
+}
+
+test "family nfl renders quarters, leaders, and venue in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyNfl();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final", "TV: FOX", "Lincoln Financial Field (69596)", "Total", "11-3", "10-4", "Jalen Hurts 1 Yd run", "KC Passing", "Total Yards" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, body, "R   H   E") == null);
+    try expectDetailParity(game);
+}
+
+test "family nba renders quarters and leaders in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyNba();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final", "TV: TNT", "TD Garden (19156)", "Total", "112", "45-20", "Tatum", "Jayson Tatum" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try expectDetailParity(game);
+}
+
+test "family nhl renders periods and records in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyNhl();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final/OT", "TV: ESPN+", "TD Garden (17850)", "Total", "38-14-9", "Pastrnak" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try expectDetailParity(game);
+}
+
+test "family soccer renders leaders and venue without a grid in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familySoccer();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Full Time", "TV: NBC", "Emirates Stadium (60704)", "18-3-5", "Saka", "Possession" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    // No period cells upstream: no linescore grid, no R/H/E, no Total.
+    try std.testing.expect(std.mem.indexOf(u8, body, "Total") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "R   H   E") == null);
+    try expectDetailParity(game);
+}
+
+test "family tennis renders athletes, venue, and network in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyTennis();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final", "TV: ESPN2", "Arthur Ashe Stadium", "Carlos Alcaraz", "Jannik Sinner" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, body, "Total") == null);
+    try expectDetailParity(game);
+}
+
+test "family racing renders the field and circuit in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyRacing();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final", "TV: ESPN", "Monza Circuit (93900)", "Max Verstappen", "Lando Norris" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try expectDetailParity(game);
+}
+
+test "family mma renders the bout, venue, and leaders in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyMma();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final", "TV: PPV", "T-Mobile Arena (19600)", "Islam Makhachev", "Fight of the Night" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try expectDetailParity(game);
+}
+
+test "family golf renders the leaderboard and course in text and HTML" {
+    const arena = std.testing.allocator;
+    const game = familyGolf();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{ "Final", "TV: CBS", "Augusta National", "Scottie Scheffler", "Rory McIlroy" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
+    }
+    try expectDetailParity(game);
+}
+
+test "family live baseball renders the situation chip under the network line" {
+    const arena = std.testing.allocator;
+    const game = familyLiveBaseball();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    const tv_at = std.mem.indexOf(u8, body, "TV: ESPN").?;
+    const chip_at = std.mem.indexOf(u8, body, "2-1, 1 out").?;
+    try std.testing.expect(tv_at < chip_at);
+    try std.testing.expect(std.mem.indexOf(u8, body, "Aaron Nola vs Ronald Acuna Jr.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "Ball 3 outside.") != null);
+    try expectDetailParity(game);
+    // Live HTML arms the updater without breaking parity.
+    const page = try detailHtml(arena, game, null, null);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "data-live") != null);
+}
+
+test "family detail without a network skips the TV line on both surfaces" {
+    const arena = std.testing.allocator;
+    var game = familyNba();
+    game.network = null;
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "TV:") == null);
+    try expectDetailParity(game);
+}
+
+/// Live regression (2026-09-10, game 401816884): the HOU winner row
+/// rendered `2 ✓ …` — record replaced by an ellipsis — despite space
+/// remaining on the line. Root cause (traced, not guessed): the
+/// participant composer is cell-exact, but the HTML emit refits the row
+/// through the byte-budget `table.fit` (`s.len <= width`), and the
+/// 3-byte `✓` makes an exactly-fitting row look 2 bytes over. The
+/// record column was never dropped by the composer; the refit cut it.
+fn truncFixture() detail.GameDetail {
+    return .{
+        .id = "401816884",
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-06",
+        .state = "post",
+        .status = "Final",
+        .venue = "Daikin Park",
+        .participants = &.{
+            .{
+                .id = "19",
+                .name = "Philadelphia Phillies",
+                .abbreviation = "PHI",
+                .score = "1",
+                .winner = false,
+                .home_away = "away",
+                .record = "82-65",
+            },
+            .{
+                .id = "18",
+                .name = "Houston Astros",
+                .abbreviation = "HOU",
+                .score = "2",
+                .winner = true,
+                .home_away = "home",
+                .record = "74-73",
+            },
+        },
+    };
+}
+
+fn expectParticipantRowsIntact(page_text: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, page_text, '\n');
+    var phi = false;
+    var hou = false;
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "PHI") == null and std.mem.indexOf(u8, line, "HOU") == null) continue;
+        if (std.mem.indexOf(u8, line, "Philadelphia Phillies") != null) {
+            phi = true;
+            try std.testing.expect(std.mem.indexOf(u8, line, "82-65") != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, "…") == null);
+        }
+        if (std.mem.indexOf(u8, line, "Houston Astros") != null) {
+            hou = true;
+            try std.testing.expect(std.mem.indexOf(u8, line, "2") != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, "✓") != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, "74-73") != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, "…") == null);
+        }
+    }
+    try std.testing.expect(phi and hou);
+}
+
+test "detail winner row keeps its record instead of an ellipsis" {
+    const arena = std.testing.allocator;
+    const game = truncFixture();
+    const body = try renderText(arena, game, false, null, null);
+    defer arena.free(body);
+    try expectParticipantRowsIntact(body);
+    const page = try detailHtml(arena, game, null, null);
+    defer arena.free(page);
+    const seen = try vd.expectVisibleParity(arena, page);
+    defer arena.free(seen);
+    try expectParticipantRowsIntact(seen);
+    try std.testing.expect(std.mem.indexOf(u8, seen, "…") == null);
+    try expectDetailParity(game);
+}
+
+test "detail participant rows never truncate with space to spare, widths 40..200" {
+    const arena = std.testing.allocator;
+    const game = truncFixture();
+    // Composer level: the honest every-width sweep (`participantLines`
+    // takes the width directly; the page functions clamp below 52).
+    var w: usize = 40;
+    while (w <= 200) : (w += 1) {
+        const rows = try vd.participantLines(arena, game.participants, w);
+        defer vd.freeLines(arena, rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        for (rows) |row| {
+            _ = try std.unicode.Utf8View.init(row);
+            try std.testing.expect(table.textCells(row) <= w);
+            try std.testing.expect(std.mem.indexOf(u8, row, "…") == null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, rows[0], "82-65") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rows[1], "74-73") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rows[1], "✓") != null);
+    }
+    // Page level: text and HTML agree at every rendered width, and the
+    // short fixture never overflows so no row may carry an ellipsis.
+    w = 52;
+    while (w <= 200) : (w += 1) {
+        const width: u16 = @intCast(w);
+        const body = try renderText(arena, game, false, width, null);
+        defer arena.free(body);
+        try expectParticipantRowsIntact(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "…") == null);
+        const page = try detailHtml(arena, game, width, null);
+        defer arena.free(page);
+        const seen = try vd.expectVisibleParity(arena, page);
+        defer arena.free(seen);
+        try expectParticipantRowsIntact(seen);
+        try std.testing.expect(std.mem.indexOf(u8, seen, "…") == null);
+    }
+}
+
+test "scoreboard and team composers hold the same fixture without truncation" {
+    const arena = std.testing.allocator;
+    // Scoreboard composer: same two sides as domain participants.
+    const sides = [_]core.domain.Participant{
+        .{ .id = "19", .name = "Philadelphia Phillies", .abbreviation = "PHI", .score = "1", .winner = false, .home_away = "away", .record = "82-65" },
+        .{ .id = "18", .name = "Houston Astros", .abbreviation = "HOU", .score = "2", .winner = true, .home_away = "home", .record = "74-73" },
+    };
+    // Team composer: the same final from the viewed side's schedule row.
+    const sched: core.schedule.GameRef = .{
+        .id = "401816884",
+        .date = "2026-09-06",
+        .opponent_abbrev = "HOU",
+        .opponent_name = "Houston Astros",
+        .home_away = "away",
+        .status = "Final",
+        .state = "post",
+        .result = "L 1-2",
+    };
+    // Scoreboard sweep starts at 41: the name column is `w - 20`
+    // (abbr 4 + gaps + score 4 + ` (record)` 7 + tick 2 + separators),
+    // so the 21-cell "Philadelphia Phillies" needs w >= 41 — below
+    // that the name (never the record) legitimately truncates.
+    var w: usize = 41;
+    while (w <= 200) : (w += 1) {
+        for (sides) |side| {
+            const row = try vd.scoreParticipantLine(arena, side, w);
+            defer arena.free(row);
+            _ = try std.unicode.Utf8View.init(row);
+            try std.testing.expect(table.textCells(row) <= w);
+            try std.testing.expect(std.mem.indexOf(u8, row, "…") == null);
+            try std.testing.expect(std.mem.indexOf(u8, row, side.record.?) != null);
+            if (side.winner) try std.testing.expect(std.mem.indexOf(u8, row, "✓") != null);
+        }
+        const base = try vd.gameLine(arena, sched);
+        defer arena.free(base);
+        const fitted = try vd.fitLine(arena, base, w, null, false);
+        defer arena.free(fitted);
+        _ = try std.unicode.Utf8View.init(fitted);
+        try std.testing.expect(table.textCells(fitted) <= w);
+        try std.testing.expect(std.mem.indexOf(u8, fitted, "…") == null);
+        try std.testing.expect(std.mem.indexOf(u8, fitted, "L 1-2") != null);
+    }
 }

@@ -1,45 +1,22 @@
 const std = @import("std");
+const domain = @import("domain.zig");
 
 /// Provider-neutral per-game detail view. Baseball-first in spirit but every
 /// field name is sport-neutral (`period`, never `inning`).
-pub const DetailLineScore = struct {
-    period: ?i64 = null,
-    display: []const u8 = "",
+///
+/// Reunified: the line score is exactly `domain.LineScore` (identical
+/// shape — one period's score for one side); this alias keeps every
+/// `DetailLineScore` construction site compiling untouched.
+pub const DetailLineScore = domain.LineScore;
 
-    pub const jsonschema = .{
-        .name = "DetailLineScore",
-        .description = "One period's score for one side of a game.",
-    };
-};
-
-/// Detail-side participant. Identity fields mirror `domain.Participant`
-/// (`domain.Participant` itself is untouched); this struct only adds the
-/// per-period breakdown plus hits/errors/record/probable starter.
-pub const DetailParticipant = struct {
-    id: []const u8,
-    name: []const u8,
-    abbreviation: []const u8,
-    score: []const u8,
-    winner: bool,
-    home_away: ?[]const u8 = null,
-    lines: []const DetailLineScore = &.{},
-    hits: ?[]const u8 = null,
-    errors: ?[]const u8 = null,
-    record: ?[]const u8 = null,
-    probable: ?[]const u8 = null,
-
-    pub const jsonschema = .{
-        .name = "DetailParticipant",
-        .description = "One side of a game with its per-period breakdown.",
-        .fields = .{
-            .home_away = .{ .description = "The team-sport side when the provider supplies one." },
-            .hits = .{ .description = "Total hits (or sport equivalent) when the provider supplies them." },
-            .errors = .{ .description = "Total errors (or sport equivalent) when the provider supplies them." },
-            .record = .{ .description = "Overall record summary, e.g. \"88-56\"." },
-            .probable = .{ .description = "Probable starter name when the provider supplies one." },
-        },
-    };
-};
+/// Detail-side participant: exactly `domain.Participant` (identity fields
+/// plus the per-period breakdown and hits/errors/record/probable — the
+/// old mirror struct is reunified into the single scoreboard struct, so
+/// this alias keeps every `DetailParticipant` site compiling untouched).
+/// Wire change is additive-only: board payloads may now carry
+/// hits/errors/probable (null when unset), detail payloads may now carry
+/// `form` (null when unset); no field was renamed or removed.
+pub const DetailParticipant = domain.Participant;
 
 pub const DetailSituation = struct {
     balls: i64 = 0,
@@ -121,6 +98,11 @@ pub const DetailGame = struct {
     date: []const u8,
     state: []const u8,
     status: []const u8,
+    /// Day-unique human id, copied from the board row the detail enriches
+    /// (`{away}-{home}[-N]` for duels, `event-N` otherwise; see
+    /// `domain.Game.slug`). Additive in JSON next to `id`, which stays the
+    /// resolution address. Empty only when the board row carried none.
+    slug: []const u8 = "",
     venue: ?[]const u8 = null,
     attendance: ?i64 = null,
     series: ?[]const u8 = null,
@@ -140,6 +122,12 @@ pub const DetailGame = struct {
     // (e.g. "ATL At Bats 35"). Empty when the provider supplies none;
     // renderers skip the section rather than erroring.
     team_stats: []const []const u8 = &.{},
+    /// Injury report lines (e.g. "SEA Sam Darnold Doubtful (Hip)");
+    /// empty when the provider supplies none.
+    injuries: []const []const u8 = &.{},
+    /// Home-team win probability from the last win-probability sample
+    /// (e.g. "SEA 61.3%"); null when the provider supplies none.
+    win_probability: ?[]const u8 = null,
 
     pub const jsonschema = .{
         .name = "DetailGame",
@@ -147,11 +135,14 @@ pub const DetailGame = struct {
         .fields = .{
             .schema_version = .{ .@"const" = "1" },
             .date = .{ .format = "date" },
+            .slug = .{ .description = "Day-unique human id on the game date: {away}-{home}[-N] for duels, event-N otherwise. Additive; id stays the resolution address." },
             .venue = .{ .description = "Venue full name when the provider supplies one." },
             .attendance = .{ .description = "Ticketed attendance when the provider supplies it." },
             .series = .{ .description = "Series summary supplied by the provider; absent when not derivable." },
             .network = .{ .description = "TV broadcaster when the provider supplies one." },
             .leaders = .{ .description = "Short statistical leader strings, e.g. team totals and top performers." },
+            .injuries = .{ .description = "Injury report lines when the provider supplies them; absent otherwise." },
+            .win_probability = .{ .description = "Home-team win probability when the provider supplies it." },
             .lineups = .{ .description = "Starting lineups in batting order when the provider supplies a batting group; absent otherwise." },
             .team_stats = .{ .description = "Box-score team total lines when the provider supplies them; absent otherwise." },
         },
@@ -159,8 +150,8 @@ pub const DetailGame = struct {
 };
 
 test "detail structs carry jsonschema names" {
-    try std.testing.expectEqualStrings("DetailLineScore", DetailLineScore.jsonschema.name);
-    try std.testing.expectEqualStrings("DetailParticipant", DetailParticipant.jsonschema.name);
+    try std.testing.expectEqualStrings("LineScore", DetailLineScore.jsonschema.name);
+    try std.testing.expectEqualStrings("Participant", DetailParticipant.jsonschema.name);
     try std.testing.expectEqualStrings("DetailSituation", DetailSituation.jsonschema.name);
     try std.testing.expectEqualStrings("DetailDecision", DetailDecision.jsonschema.name);
     try std.testing.expectEqualStrings("DetailScoringPlay", DetailScoringPlay.jsonschema.name);
@@ -187,6 +178,8 @@ test "game detail defaults to empty collections" {
     try std.testing.expectEqual(@as(usize, 0), game_detail.scoring_plays.len);
     try std.testing.expectEqual(@as(usize, 0), game_detail.leaders.len);
     try std.testing.expectEqual(@as(usize, 0), game_detail.lineups.len);
+    try std.testing.expectEqual(@as(usize, 0), game_detail.injuries.len);
+    try std.testing.expect(game_detail.win_probability == null);
 }
 
 pub const LineupEntry = DetailLineupEntry;

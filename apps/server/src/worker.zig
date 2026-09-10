@@ -53,6 +53,7 @@ const digest = @import("digest.zig");
 const stream = @import("stream.zig");
 const tz = @import("tz.zig");
 const tour = @import("tour.zig");
+const vd = @import("view.zig");
 
 const default_base_url = "https://site.api.espn.com/apis/site/v2";
 
@@ -230,6 +231,8 @@ pub fn fetch(request: *workers.Request, env: *workers.Env, _: *workers.Context) 
         .today => |route| return serveToday(env, alloc, route, format),
         .date_alias => |route| return serveDateAlias(env, alloc, route, format, zone),
         .week_alias => |route| return serveWeekAlias(env, alloc, route, format),
+        .date_event => |route| return serveDateEvent(env, alloc, route, format, zone),
+        .week_event => |route| return serveWeekEvent(env, alloc, route, format),
         .standings => |route| return serveStandings(env, alloc, route, format, zone),
         .tour => |route| return serveTour(alloc, route, format),
         .tour_asset => |route| return serveTourAsset(route),
@@ -260,7 +263,7 @@ fn serveBoard(
     // the request zone via tz.resolveDay), path prefix and non-date query
     // excluded from the key.
     const epoch_s = epochSecondsNow();
-    const slug = try edge.canonicalSlug(alloc, league.slug);
+    const slug = try core.cache.canonicalSlug(alloc, league.slug);
     const day = try tz.resolveDay(alloc, route.date, epoch_s, zone);
     // Render variants join the edge key: bodies are cached fully rendered,
     // so two widths (or color on/off, art on/off, or ?0, or ?tz= zones) in one 30s bucket
@@ -346,7 +349,7 @@ fn serveBoard(
     // point, so errors are never cached.
     // Week boards are never stored (key has no week component).
     if (route.week != null) return resp;
-    const live = edge.isLiveBoard(board);
+    const live = core.cache.isLiveBoard(board);
     const fresh_key = if (live) fresh_live else fresh_final;
     const stale_key = if (live) stale_live else stale_final;
     var for_fresh = resp.clone();
@@ -379,7 +382,7 @@ fn serveDetail(
     };
 
     const epoch_s = epochSecondsNow();
-    const slug = try edge.canonicalSlug(alloc, league.slug);
+    const slug = try core.cache.canonicalSlug(alloc, league.slug);
     // Variant edge namespace: the cached body is a render, not the
     // normalized payload (unlike the native cache), so every render variant
     // (width/height/color, plus `?0` text via the shared gameOneLine
@@ -427,26 +430,24 @@ fn serveDetail(
         .clock = workerClock,
     };
 
-    const game_detail = adapter.fetchDetail(alloc, league, route.id) catch |err| switch (err) {
-        error.GameNotFound => return errorResponse(alloc, "game not found", format, .not_found),
-        else => {
-            workers.log("upstream ESPN detail fetch failed for {s} {s}", .{ slug, route.id });
-            // Both TTL variants are probed (live first): the cached
-            // render's liveness is only known to its key.
-            if (cache.match(.{ .url = stale_live })) |stale| {
-                var resp = stale.clone();
-                resp.setHeader("cache-control", edge.client_cache_control);
-                resp.setHeader("x-sprts-cache", "stale");
-                return resp;
-            }
-            if (cache.match(.{ .url = stale_final })) |stale| {
-                var resp = stale.clone();
-                resp.setHeader("cache-control", edge.client_cache_control);
-                resp.setHeader("x-sprts-cache", "stale");
-                return resp;
-            }
-            return errorResponse(alloc, "scores are temporarily unavailable", format, .bad_gateway);
-        },
+    const game_detail = adapter.fetchDetail(alloc, league, route.id) catch |err| {
+        if (core.isNotFound(err)) return errorResponse(alloc, "game not found", format, .not_found);
+        workers.log("upstream ESPN detail fetch failed for {s} {s}", .{ slug, route.id });
+        // Both TTL variants are probed (live first): the cached
+        // render's liveness is only known to its key.
+        if (cache.match(.{ .url = stale_live })) |stale| {
+            var resp = stale.clone();
+            resp.setHeader("cache-control", edge.client_cache_control);
+            resp.setHeader("x-sprts-cache", "stale");
+            return resp;
+        }
+        if (cache.match(.{ .url = stale_final })) |stale| {
+            var resp = stale.clone();
+            resp.setHeader("cache-control", edge.client_cache_control);
+            resp.setHeader("x-sprts-cache", "stale");
+            return resp;
+        }
+        return errorResponse(alloc, "scores are temporarily unavailable", format, .bad_gateway);
     };
     // Text dispatch via the shared predicate (mirrors the native game arm):
     // text + ?0 selects renderTextOneLine, every other combination keeps
@@ -463,7 +464,7 @@ fn serveDetail(
 
     // Fresh window follows the rendered detail: 10s when the game is live,
     // else 30s; stale stays 300s.
-    const live = edge.isLiveDetail(game_detail);
+    const live = core.cache.isLiveDetail(game_detail);
     const fresh_key = if (live) fresh_live else fresh_final;
     const stale_key = if (live) stale_live else stale_final;
     var for_fresh = resp.clone();
@@ -501,7 +502,16 @@ fn serveStream(
 
     // Fetch before opening the stream: an unavailable upstream still gets
     // the normal single 502 instead of an empty SSE body (mirrors the
-    // native serveSse; errors are never cached).
+    // native serveSse; errors are never cached). Perf follow-up, evaluated
+    // and kept direct: the worker isolate is stateless (no SharedCache
+    // across connections — each stream polls independently with direct
+    // fetches, so INITIAL already mirrors the poll path), and edge entries
+    // hold fully-rendered single-league bodies with no body-read seam on
+    // the Cache.match result to reframe as SSE — a probe would cost 2
+    // matches per stream to save at most 1 fetch on a warm edge while
+    // diverging from the poll. The cached INITIAL path lives natively in
+    // main.zig (SharedCache exact-frame hit, else shared NativeCache
+    // boards); worker streams stay one direct fetch.
     const initial = adapter.fetch(alloc, league, day) catch {
         workers.log("upstream ESPN fetch failed for {s} {s}", .{ league.slug, day });
         return errorResponse(alloc, "scores are temporarily unavailable", .text, .bad_gateway);
@@ -657,9 +667,10 @@ fn boardResponse(body: []const u8, format: router.Format, cache_state: []const u
 }
 
 /// Human shortcut `/{league}/{abbr}/today`: resolve the team's game
-/// today and redirect to its canonical address (game id, or the team
-/// page when none). Fresh-only, no-store; the game id stays canonical
-/// so bookmarks and the JSON API keep one address per game.
+/// today and redirect to its human address (`/{league}/{date}/{slug}`,
+/// the same links every renderer emits), or the team page when none.
+/// The `/api/v1/` twin keeps the numeric id (JSON keeps ids).
+/// Fresh-only, no-store.
 fn serveToday(
     env: *workers.Env,
     alloc: std.mem.Allocator,
@@ -679,7 +690,7 @@ fn serveToday(
         .clock = workerClock,
     };
     const view = provider.fetchTeam(adapter, alloc, league, route.abbr) catch |err| {
-        if (err == error.TeamNotFound) {
+        if (core.isNotFound(err)) {
             return errorResponse(alloc, "unknown team; see /api/v1/leagues", format, .not_found);
         }
         workers.log("upstream ESPN team fetch failed for {s} {s}", .{ league.slug, route.abbr });
@@ -689,7 +700,7 @@ fn serveToday(
         if (route.api)
             try std.fmt.allocPrint(alloc, "/api/v1/{s}/{s}", .{ league.slug, game.id })
         else
-            try std.fmt.allocPrint(alloc, "/{s}/{s}", .{ league.slug, game.id })
+            try vd.scheduleGameHref(alloc, league.slug, route.abbr, game)
     else if (route.api)
         try std.fmt.allocPrint(alloc, "/api/v1/{s}/{s}", .{ league.slug, route.abbr })
     else
@@ -706,7 +717,7 @@ fn serveToday(
 
 /// Human game alias, date form `/{league}/{date}/{away}-{home}[-N]`: resolve
 /// the day in the request zone, fetch that board fresh, redirect to the
-/// canonical `/{league}/{id}` (a miss 404s: plain on all-duel days,
+/// numeric (legacy) `/{league}/{id}` (a miss 404s: plain on all-duel days,
 /// duel-only hint past them). Fresh-only,
 /// no-store, no `/api/v1/` twin (serveToday parity).
 fn serveDateAlias(
@@ -752,8 +763,8 @@ fn serveDateAlias(
 /// (football only — gated on the league sport): fetch the week's board with
 /// NO dates param (ESPN resolves the week alone), verify the response season
 /// year against the URL season (ESPN ignores unknown season params — a
-/// mismatch 404s, never misleads), redirect to the canonical game id.
-/// Fresh-only, no-store (serveToday parity).
+/// mismatch 404s, never misleads), redirect to the numeric (legacy) game
+/// id. Fresh-only, no-store (serveToday parity).
 fn serveWeekAlias(
     env: *workers.Env,
     alloc: std.mem.Allocator,
@@ -800,6 +811,101 @@ fn serveWeekAlias(
     return resp;
 }
 
+/// Human game ordinal, date form `/{league}/{date}/event[-N]`: resolve the
+/// day in the request zone, fetch that board fresh, redirect to the Nth
+/// game in board order (every game: duels and non-duels alike; a miss
+/// 404s with the duel/non-duel-aware message). Fresh-only, no-store, no
+/// `/api/v1/` twin (serveDateAlias parity).
+fn serveDateEvent(
+    env: *workers.Env,
+    alloc: std.mem.Allocator,
+    route: router.DateEventRoute,
+    format: router.Format,
+    zone: tz.Zone,
+) !workers.Response {
+    const league = core.leagues.find(route.league) orelse {
+        return errorResponse(alloc, "unknown league; see /api/v1/leagues", format, .not_found);
+    };
+    var transport_state = WorkerTransport{};
+    const base_url = (try env.get("SPRTS_ESPN_BASE_URL")) orelse default_base_url;
+    const adapter = provider.EspnAdapter{
+        .allocator = alloc,
+        .io = workers.io(),
+        .base_url = base_url,
+        .transport = transport_state.asTransport(),
+        .clock = workerClock,
+    };
+    const day = try tz.resolveDay(alloc, route.date, epochSecondsNow(), zone);
+    const board = adapter.fetch(alloc, league, day) catch {
+        workers.log("upstream ESPN fetch failed for {s} {s}", .{ league.slug, day });
+        return errorResponse(alloc, "scores are temporarily unavailable", format, .bad_gateway);
+    };
+    const game = provider.findGameByOrdinal(board, route.n) orelse {
+        const browse = try std.fmt.allocPrint(alloc, "/{s}?date={s}", .{ league.slug, day });
+        return errorResponse(alloc, try provider.aliasMissMessage(alloc, board, browse), format, .not_found);
+    };
+    const target = try std.fmt.allocPrint(alloc, "/{s}/{s}", .{ league.slug, game.id });
+    const body = try std.fmt.allocPrint(alloc, "{s}\n", .{target});
+    var resp = workers.Response.new();
+    resp.setStatus(.found);
+    resp.setHeader("location", target);
+    resp.setHeader("cache-control", "no-store");
+    resp.setHeader("x-content-type-options", "nosniff");
+    resp.setBody(body);
+    return resp;
+}
+
+/// Human game ordinal, week form `/{league}/{YYYY}/week{N}/event[-N]`
+/// (football only — gated on the league sport): fetch the week's board
+/// with NO dates param, verify the response season year against the URL
+/// season (a mismatch 404s, never misleads), redirect to the Nth game in
+/// board order. Fresh-only, no-store (serveWeekAlias parity).
+fn serveWeekEvent(
+    env: *workers.Env,
+    alloc: std.mem.Allocator,
+    route: router.WeekEventRoute,
+    format: router.Format,
+) !workers.Response {
+    const league = core.leagues.find(route.league) orelse {
+        return errorResponse(alloc, "unknown league; see /api/v1/leagues", format, .not_found);
+    };
+    if (!std.mem.eql(u8, league.sport, "Football")) {
+        return errorResponse(alloc, "week games are football-only", format, .not_found);
+    }
+    const season = std.fmt.parseInt(u16, route.season, 10) catch {
+        return errorResponse(alloc, "game not found", format, .not_found);
+    };
+    var transport_state = WorkerTransport{};
+    const base_url = (try env.get("SPRTS_ESPN_BASE_URL")) orelse default_base_url;
+    const adapter = provider.EspnAdapter{
+        .allocator = alloc,
+        .io = workers.io(),
+        .base_url = base_url,
+        .transport = transport_state.asTransport(),
+        .clock = workerClock,
+    };
+    const week_board = adapter.fetchWeekBoard(alloc, league, route.season, route.week) catch {
+        workers.log("upstream ESPN week fetch failed for {s}", .{league.slug});
+        return errorResponse(alloc, "scores are temporarily unavailable", format, .bad_gateway);
+    };
+    if (week_board.season_year == null or week_board.season_year.? != season) {
+        return errorResponse(alloc, "game not found", format, .not_found);
+    }
+    const game = provider.findGameByOrdinal(week_board.board, route.n) orelse {
+        const browse = try std.fmt.allocPrint(alloc, "/{s}?week={d}", .{ league.slug, route.week });
+        return errorResponse(alloc, try provider.aliasMissMessage(alloc, week_board.board, browse), format, .not_found);
+    };
+    const target = try std.fmt.allocPrint(alloc, "/{s}/{s}", .{ league.slug, game.id });
+    const body = try std.fmt.allocPrint(alloc, "{s}\n", .{target});
+    var resp = workers.Response.new();
+    resp.setStatus(.found);
+    resp.setHeader("location", target);
+    resp.setHeader("cache-control", "no-store");
+    resp.setHeader("x-content-type-options", "nosniff");
+    resp.setBody(body);
+    return resp;
+}
+
 /// Team view through the edge cache. Mirrors `serveBoard` with the team
 /// key scheme (see edge_cache.zig): one normalized `fetchTeam` per request,
 /// every format rendered from it; fresh 60s bucket served directly, stale
@@ -818,8 +924,8 @@ fn serveTeam(
     };
 
     const epoch_s = epochSecondsNow();
-    const slug = try edge.canonicalSlug(alloc, league.slug);
-    const abbr = try edge.canonicalAbbr(alloc, route.abbr);
+    const slug = try core.cache.canonicalSlug(alloc, league.slug);
+    const abbr = try core.cache.canonicalAbbr(alloc, route.abbr);
     const tag = try variantTag(alloc, format, route.width, route.height, color, format == .text and route.oneline, zone, route.art, false);
     const key = try edge.teamKey(alloc, slug, abbr, tag);
     const fresh_key = try edge.teamFreshKey(alloc, key, epoch_s);
@@ -845,7 +951,7 @@ fn serveTeam(
     };
 
     const view = provider.fetchTeam(adapter, alloc, league, route.abbr) catch |err| {
-        if (err == error.TeamNotFound) {
+        if (core.isNotFound(err)) {
             return errorResponse(alloc, "unknown team; see /api/v1/leagues", format, .not_found);
         }
         workers.log("upstream ESPN team fetch failed for {s} {s}", .{ slug, abbr });
@@ -896,7 +1002,7 @@ fn serveStandings(
     };
 
     const epoch_s = epochSecondsNow();
-    const slug = try edge.canonicalSlug(alloc, league.slug);
+    const slug = try core.cache.canonicalSlug(alloc, league.slug);
     // Standings has no one-line renderer (the flag never changes the body),
     // so `oneline` keys as false and `?0` shares the full entry. The zone
     // still namespaces the key so a `?tz=` render never shadows the default.
@@ -926,7 +1032,7 @@ fn serveStandings(
     };
 
     const table_data = provider.fetchStandings(adapter, alloc, league) catch |err| {
-        if (err == error.UnsupportedLeague) {
+        if (core.isNotFound(err)) {
             return errorResponse(alloc, "standings unavailable for this league; see /api/v1/leagues", format, .not_found);
         }
         workers.log("upstream ESPN standings fetch failed for {s}", .{league.slug});
@@ -971,7 +1077,7 @@ fn serveTeams(
     };
 
     const epoch_s = epochSecondsNow();
-    const slug = try edge.canonicalSlug(alloc, league.slug);
+    const slug = try core.cache.canonicalSlug(alloc, league.slug);
     const key = try edge.teamsKey(alloc, slug);
     const fresh_key = try edge.teamsFreshKey(alloc, key, epoch_s);
     const stale_key = try edge.teamsStaleKey(alloc, key, epoch_s);
@@ -1092,7 +1198,22 @@ fn serveAll(
     // per-league match (it never saved anything — the digest composition
     // below re-renders regardless) and no warming puts (single-league
     // routes fetch on their own demand at 3 ops each). First hit costs
-    // ~20 fetches + 1 put; repeats cost one match. The variant tag must
+    // ~20 fetches + 1 put; repeats cost one match. Perf follow-up,
+    // evaluated and skipped: sharing /all's per-league fetches with the
+    // single-league edge entries in either direction risks the
+    // 50-subrequest/invocation budget and is semantically mismatched (the
+    // edge stores fully-rendered per-variant bodies; /all needs normalized
+    // boards to compose its own digest render, so renders are not reusable
+    // without a second normalized namespace). Counts, with 20 leagues:
+    // today a digest miss costs 1 match + 20 fetches + 1 put = 22 ops, a
+    // hit 1 op. Read-sharing (probe each league's live+final fresh keys,
+    // liveness unknown pre-fetch) costs 1 + 20*2 matches + up to 20
+    // fetches + 1 put = up to 62 ops cold — over budget. Single-probe
+    // reads fit (1 + 20 + 20 + 1 = 42) but serve the wrong TTL variant for
+    // live games. Write-sharing (warm one canonical single-league render
+    // per league) costs 1 + 20 + 20 + 1 = 42 fresh-only, 62 with stale —
+    // near/over budget for one variant slice while other variants still
+    // miss. So /all keeps its digest-level entry only. The variant tag must
     // include oneline: ?0 renders a different body than the full digest.
     // Art joins the tag too: digest sections carry scoreboard marks.
     const tag = try variantTag(alloc, format, route.width, route.height, color, format == .text and route.oneline, zone, route.art, false);
@@ -1327,7 +1448,7 @@ test "worker all?0 matches the native one-line composer" {
     // league emits nothing.
     const lines = try serveAllOneLine(arena, &sections, false, false, .et);
     defer arena.free(lines);
-    try std.testing.expect(std.mem.indexOf(u8, lines, "mlb 9/6 ET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "mlb 09-06 ET") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines, "2026-09-06") == null);
     try std.testing.expect(std.mem.indexOf(u8, lines, "Final AWY 2 @ HME 5 ✓") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines, "nfl") == null);
