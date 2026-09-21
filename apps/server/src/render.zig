@@ -9,6 +9,7 @@ const provider = @import("provider.zig");
 const table = @import("table.zig");
 const tz = @import("tz.zig");
 const view = @import("view.zig");
+const fonts = @import("fonts.zig");
 
 /// Classic box: 52 terminal columns, 50 between the borders.
 const default_inner_width = 50;
@@ -79,8 +80,8 @@ test "scoreboard json carries both id and slug" {
                 .slug = "event-2",
                 .name = "Grand Prix",
                 .starts_at = "2026-09-09T13:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -114,9 +115,11 @@ test "scoreboard json carries both id and slug" {
 /// All-final boards (at least one game, every `state == "post"`) read as
 /// the home summary instead of full cards: one `view.homeGameLine` row
 /// per game — the same columns as the home rows — with no marks, no TV
-/// lines, and no `game:` pointers. Each row still closes with a
-/// separator rule so the HTML linkifier keys one game link per row.
-/// Empty boards keep their note; any live/scheduled game (or an unknown
+/// lines, and no `game:` pointers. Compact boards carry no per-game
+/// separator rules: the frame opens once under the heading and the rows
+/// run uninterrupted like the homepage (the HTML linkifier keys compact
+/// rows positionally, not off rules — see `writeLinkedScoreboard`).
+/// Empty boards keep their note; any live game (or an unknown
 /// league slug, which has no home geometry to compose) keeps the rich
 /// card form.
 pub fn textWithZoneArt(allocator: std.mem.Allocator, board: domain.Scoreboard, color: bool, width: ?u16, height: ?u16, zone: tz.Zone, art: bool) ![]u8 {
@@ -134,10 +137,12 @@ pub fn textWithZoneArt(allocator: std.mem.Allocator, board: domain.Scoreboard, c
     if (board.games.len == 0) {
         try table.writeLine(w, "No games scheduled.", cols, null, color);
     }
-    // All-final fast form (see the doc comment): one shared home row per
-    // game, decided once for the whole board — never per game — so mixed
-    // boards stay uniformly rich.
-    const compact = board.games.len > 0 and view.boardIsAllFinal(board) and leagues.find(board.league) != null;
+    // Compact fast form (see the doc comment): one shared home row per
+    // game, decided once for the whole board — never per game — so live
+    // boards stay uniformly rich. The gate is pre/post (no live games):
+    // past all-final days, future all-scheduled days, and mixed
+    // post+pre days all read as the homepage rows.
+    const compact = board.games.len > 0 and view.boardIsPrePost(board) and leagues.find(board.league) != null;
     const compact_widths = if (compact) view.scoreboardCompactWidths(board) else view.CompactWidths{ .slug_w = 3, .abbr_w = 2 };
     const compact_league = if (compact) leagues.find(board.league) else null;
     for (board.games[0..shown]) |game| {
@@ -148,7 +153,6 @@ pub fn textWithZoneArt(allocator: std.mem.Allocator, board: domain.Scoreboard, c
                 try std.fmt.allocPrint(allocator, "{s}", .{game.status});
             defer allocator.free(line);
             try table.writeLine(w, line, cols, view.statusAnsi(game.state), color);
-            try table.writeSeparator(w, cols);
             continue;
         }
         try table.writeLine(w, game.status, cols, view.statusAnsi(game.state), color);
@@ -232,7 +236,7 @@ fn colorize(w: *std.Io.Writer, code: []const u8, s: []const u8, enabled: bool) !
 }
 
 /// Compact `sprts` wordmark for terminal home pages: the same 13
-/// (`logo_dark_svg`, 13 polygons on a 10-unit grid) transliterated with
+/// (`logo_svg`, 13 polygons on a 10-unit grid) transliterated with
 /// half-block characters so each logo pixel renders ~square — terminal
 /// cells are ~2:1 tall, so full blocks stretched the mark vertically.
 /// Pixel rows pair up (ascender+x-height, two mid rows, descender
@@ -469,7 +473,9 @@ fn gameIsLive(game: domain.Game) bool {
 /// Live games first, then one section per league with games today
 /// (league header links to the league page in HTML), then idle leagues
 /// as links. Leagues with no board (fetch failed) count as idle: the
-/// page never fails because of one league. Rules are sparing: the frame
+/// page never fails because of one league. A league whose every game is
+/// live or nothing-to-show opens no section at all, so a header is never
+/// followed by a blank. Rules are sparing: the frame
 /// opens once at the top and closes once at the bottom; sections breathe
 /// through blank spacer rows, never mid rules — the grid stays quiet
 /// even on dense days.
@@ -510,14 +516,22 @@ fn homeSections(
     if (live) separated = true;
     for (boards) |result| {
         const board = result.board orelse continue;
-        var has_today = false;
+        // Visible-row lookahead: a section opens only when at least one
+        // non-live game composes to a row. A board of nothing-but-live
+        // games regroups under LIVE NOW; a board whose every game is
+        // nothing-to-show (nameless, participant-free, so `homeGameLine`
+        // stays null) opens no bare header — otherwise the inter-section
+        // breather lands directly under the header and reads as a stray
+        // blank inside the section.
+        var has_visible = false;
         for (board.games) |game| {
-            if (!gameIsLive(game)) {
-                has_today = true;
-                break;
-            }
+            if (gameIsLive(game)) continue;
+            const probe = try view.homeGameLine(allocator, result.league, game, slug_w, abbr_w) orelse continue;
+            allocator.free(probe);
+            has_visible = true;
+            break;
         }
-        if (!has_today) continue;
+        if (!has_visible) continue;
         if (separated) try w.writeByte('\n');
         // League header: name plus M/D date (year is implicit in the
         // page heading). Whole line links to the league page in HTML.
@@ -898,7 +912,8 @@ pub fn scoreHtmlArt(allocator: std.mem.Allocator, board: domain.Scoreboard, widt
 
 /// Post-pass linkifier for `scoreHtml`: re-emits the plain-text table
 /// line by line, wrapping each game's status cell in a
-/// `<a href="/{league}/{id}" id="game-{id}">` anchor and each team's
+/// `<a href="/{league}/{date}/{slug}" id="game-{id}">` anchor (legacy
+/// numeric href when the game carries no stamped slug) and each team's
 /// abbreviation/name in `<a href="/{league}/{abbr}">` anchors. The
 /// `text` renderer stays the single source of layout: only invisible
 /// tags are added, so the visible text matches `text(color=false)`
@@ -920,6 +935,11 @@ pub fn scoreHtmlArt(allocator: std.mem.Allocator, board: domain.Scoreboard, widt
 /// either way.
 pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, board: domain.Scoreboard, body: []const u8, color_body: []const u8, inner: usize, shown: usize, heading_as_h1: bool) !void {
     _ = inner;
+    // Compact boards (pre/post, no live — see `textWithZoneArt`) carry no
+    // per-game separator rules: heading, one home-summary row per game,
+    // then the `+N more` trailer / footer. Rows link positionally here
+    // instead of off `pending_rule` so text and HTML stay in lockstep.
+    const is_compact = board.games.len > 0 and view.boardIsPrePost(board) and leagues.find(board.league) != null;
     var game_idx: usize = 0;
     var current: ?usize = null;
     var part_pos: usize = 0;
@@ -956,8 +976,13 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
             continue;
         }
         if (line[0] == '/') {
-            // The trailing `/{league}?date=` footer carries no links.
-            try escapeInto(w, line);
+            // The trailing `/{league}?date=` footer: every `?date=` half
+            // is its own query-param link (same visible text the text
+            // renderer prints, so curl output never changes). `rel` plus
+            // `aria-label` name the prev/next direction for assistive
+            // tech; non-nav `/` lines (hostile statuses) escape as plain
+            // text, as before.
+            try writeLinkedNavLine(w, line);
             try w.writeByte('\n');
             continue;
         }
@@ -968,6 +993,20 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
             try w.writeAll(h1_open);
             try escapeInto(w, line);
             try w.writeAll("</h1>\n");
+            continue;
+        }
+        if (is_compact) {
+            // Rule-less compact rows: each content line owns exactly one
+            // game, in board order. The `+N more` trailer (or note) falls
+            // through to plain text once every shown slot is consumed.
+            if (game_idx < shown) {
+                const game = &board.games[game_idx];
+                game_idx += 1;
+                try writeGameStatusRow(w, allocator, board.league, board.date, game, line, true);
+                continue;
+            }
+            try escapeInto(w, line);
+            try w.writeByte('\n');
             continue;
         }
         if (pending_rule) {
@@ -1030,6 +1069,77 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
     }
 }
 
+/// True when a status tail token is a zone label (`ET`, `EST`/`EDT`,
+/// `UTC`/`GMT`, `UTC±…`): the `tz.zoneTag` vocabulary plus the specific
+/// Eastern forms the provider still ships (`normalizeEastern` folds those
+/// to `ET` in home tails; scoreboard cards print the raw status).
+fn isZoneToken(token: []const u8) bool {
+    if (std.mem.eql(u8, token, "ET")) return true;
+    if (std.mem.eql(u8, token, "EST")) return true;
+    if (std.mem.eql(u8, token, "EDT")) return true;
+    if (std.mem.eql(u8, token, "UTC")) return true;
+    if (std.mem.eql(u8, token, "GMT")) return true;
+    if (std.mem.startsWith(u8, token, "UTC+") or std.mem.startsWith(u8, token, "UTC-")) return true;
+    return false;
+}
+
+/// Status text with its trailing zone glued: when the fitted line ends in
+/// a zone tag, the last two words ride one `white-space:nowrap` span
+/// (`9/13 - 8:20 PM ET` keeps `PM ET` together) so a narrow phone never
+/// strands the zone on its own line. The span strips clean, so `<pre>`
+/// visible text never changes; lines without a trailing zone (or a lone
+/// zone) escape as plain text.
+fn writeGluedStatus(w: *std.Io.Writer, s: []const u8) !void {
+    const last_sp = std.mem.lastIndexOfScalar(u8, s, ' ') orelse {
+        try escapeInto(w, s);
+        return;
+    };
+    if (!isZoneToken(s[last_sp + 1 ..])) {
+        try escapeInto(w, s);
+        return;
+    }
+    const head = s[0..last_sp];
+    const glue_at = if (std.mem.lastIndexOfScalar(u8, head, ' ')) |p| p + 1 else 0;
+    try escapeInto(w, s[0..glue_at]);
+    try w.writeAll("<span class=\"nobr\">");
+    try escapeInto(w, s[glue_at..]);
+    try w.writeAll("</span>");
+}
+
+/// In-`<pre>` date-nav footer (`/{league}?date={prev}    /{league}?date={next}`):
+/// each `?date=` half becomes its own link with byte-identical visible
+/// text, so the text renderer stays the single source of layout. Only
+/// invisible tags are added, so visible-text parity holds.
+fn writeLinkedNavLine(w: *std.Io.Writer, line: []const u8) !void {
+    var i: usize = 0;
+    var linked: usize = 0;
+    while (i < line.len) {
+        if (line[i] == ' ') {
+            try w.writeByte(' ');
+            i += 1;
+            continue;
+        }
+        var j = i;
+        while (j < line.len and line[j] != ' ') : (j += 1) {}
+        const token = line[i..j];
+        if (token.len > 1 and token[0] == '/' and std.mem.indexOf(u8, token, "?date=") != null) {
+            try w.writeAll("<a href=\"");
+            try escapeInto(w, token);
+            if (linked == 0) {
+                try w.writeAll("\" rel=\"prev\" aria-label=\"previous day\">");
+            } else {
+                try w.writeAll("\" rel=\"next\" aria-label=\"next day\">");
+            }
+            try escapeInto(w, token);
+            try w.writeAll("</a>");
+            linked += 1;
+        } else {
+            try escapeInto(w, token);
+        }
+        i = j;
+    }
+}
+
 /// Status (or name-only) row for one game: the trimmed line becomes the
 /// game link and carries the per-game anchor id. The href is the human
 /// `/{league}/{date}/{slug}` (numeric legacy fallback inside), while the
@@ -1037,6 +1147,9 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
 /// Made `with_id` so a caller can reuse the wrapper for rows that already
 /// live inside a linked context without duplicating ids. Padding never
 /// enters the anchor, so underlines stop at the text.
+/// The trailing zone (if any) rides a `white-space:nowrap` span with its
+/// time inside the anchor (see `writeGluedStatus`), so narrow phones never
+/// strand it while visible text stays byte-identical.
 fn writeGameStatusRow(
     w: *std.Io.Writer,
     allocator: std.mem.Allocator,
@@ -1056,7 +1169,7 @@ fn writeGameStatusRow(
         try escapeInto(w, game.id);
     }
     try w.writeAll("\">");
-    try escapeInto(w, trimmed);
+    try writeGluedStatus(w, trimmed);
     try w.writeAll("</a>");
     try w.writeByte('\n');
 }
@@ -1386,13 +1499,13 @@ pub fn homeHtml(allocator: std.mem.Allocator) ![]u8 {
     return homeHtmlDay(allocator, null);
 }
 
-/// Home page mark: the pixel-S favicon displayed above the table (outside
-/// `<pre>`, so visible-text tests never see it). Fixed size, cached with
-/// the favicon itself.
+/// Home page mark displayed above the content. It inherits `--ink`, so one
+/// SVG works in both themes; keeping two theme-specific copies used to leave
+/// two independently-sized inline SVG boxes in the page and was the source
+/// of intermittent extra vertical space on mobile browsers.
 pub const home_logo_mark =
     "<a class=\"logo-home\" href=\"/\" aria-label=\"sprts home\">" ++
-    "<span class=\"logo-dark\">" ++ logo_dark_svg ++ "</span>" ++
-    "<span class=\"logo-light\">" ++ logo_light_svg ++ "</span></a>\n";
+    logo_svg ++ "</a>";
 
 /// Skip-to-content link: the first `<main>` child on every HTML page,
 /// visually hidden until focused. Its target is the page `<h1>
@@ -1506,20 +1619,41 @@ pub fn pageHead(w: *std.Io.Writer, title: []const u8) !void {
     return pageHeadLive(w, title, false);
 }
 
-/// Page opener with the live-stream marker: when `live` is true the `<pre>`
-/// carries `data-live="1"`, which arms the live-update script (see
-/// `live_script`); otherwise the opener is byte-identical to `pageHead`, so
-/// static pages keep their exact bytes.
-pub fn pageHeadLive(w: *std.Io.Writer, title: []const u8, live: bool) !void {
+/// Shared document shell for pages whose body is not the normal `<pre>`
+/// view (currently the browser terminal tour). `head_extra` and
+/// `main_class` are compile-time/static application markup, never request
+/// data. Request-derived titles are escaped here exactly like regular pages.
+/// Keeping doctype, viewport, favicon, theme boot, design tokens, and main
+/// spacing in one function prevents special pages from quietly becoming a
+/// second site.
+pub fn pageMainHead(
+    w: *std.Io.Writer,
+    title: []const u8,
+    comptime head_extra: []const u8,
+    comptime main_class: ?[]const u8,
+) !void {
     try w.writeAll("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
         "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">" ++
         "<title>");
     try escapeInto(w, title);
-    // Theme script before the stylesheet: the stored/OS theme lands on
-    // `data-theme` ahead of first CSS application, so navigating between
-    // pages never flashes the default theme (the reported "reset").
-    try w.writeAll("</title>" ++ theme_script ++ page_style ++ "</head><body><main>" ++ skip_link ++ home_logo_mark);
+    try w.writeAll("</title>" ++ theme_script ++ page_style ++ head_extra ++ "</head><body>");
+    if (main_class) |class| {
+        try w.writeAll("<main class=\"");
+        try w.writeAll(class);
+        try w.writeAll("\">");
+    } else {
+        try w.writeAll("<main>");
+    }
+}
+
+/// Page opener with the live-stream marker: when `live` is true the `<pre>`
+/// carries `data-live="1"`, which arms the live-update script (see
+/// `live_script`); otherwise the opener is byte-identical to `pageHead`, so
+/// static pages keep their exact bytes.
+pub fn pageHeadLive(w: *std.Io.Writer, title: []const u8, live: bool) !void {
+    try pageMainHead(w, title, "", null);
+    try w.writeAll(skip_link ++ home_logo_mark);
     if (live) {
         try w.writeAll("<pre data-live=\"1\">");
     } else {
@@ -1614,8 +1748,9 @@ pub fn escapeInto(w: *std.Io.Writer, value: []const u8) !void {
 }
 
 const page_style =
-    \\<style>:root{--bg:#0d0e10;--ink:#f2f3f4;--muted:#8a8f98;--link:#6fd3a0;--live:#ff7b7b;--up:#e8c547;--win:#5fd08a}html[data-theme="light"]{--bg:#f4f1e8;--ink:#1c2420;--muted:#5f6a63;--link:#0b6e4f;--live:#c81e1e;--up:#8a6d00;--win:#0b6e4f}html,body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:640px;margin:auto;padding:20px 14px}pre{margin:0;font:16px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-wrap:break-word}a{color:var(--link)}pre a{color:var(--link);font-weight:bold;text-decoration:none}pre a:hover{text-decoration:underline;text-underline-offset:2px}.dim{color:var(--muted)}.live{color:var(--live);font-weight:bold}.upcoming{color:var(--up)}.win{color:var(--win);font-weight:bold}nav{margin-top:14px;font:14px ui-monospace,monospace}nav a{margin-right:16px;padding:6px 2px}@media(max-width:480px){main{padding:12px 8px}pre{font-size:13px}}.logo-dark,.logo-light{display:block;margin:0 0 10px}.logo-light{display:none}html[data-theme="light"] .logo-dark{display:none}html[data-theme="light"] .logo-light{display:block}}a:focus-visible{outline:2px solid var(--link);outline-offset:2px}h1{margin:0;padding:0;font:inherit}.skip-link{position:absolute;left:-9999px;top:0;padding:8px;background:var(--bg);color:var(--link)}.skip-link:focus{position:static}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}@media(prefers-contrast:more){.live{font-weight:900;text-decoration:underline}}</style>
-;
+    "<style>" ++ fonts.font_face_css ++
+    \\:root{--bg:#0d0e10;--ink:#f2f3f4;--muted:#8a8f98;--link:#6fd3a0;--live:#ff7b7b;--up:#e8c547;--win:#5fd08a;--line:#2a332c}html[data-theme="light"]{--bg:#f4f1e8;--ink:#1c2420;--muted:#5f6a63;--link:#0b6e4f;--live:#c81e1e;--up:#8a6d00;--win:#0b6e4f;--line:#c9c4b8}html,body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:640px;margin:auto;padding:20px 14px}pre{margin:0;font:16px/1.5 "Sprts Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;white-space:pre-wrap;word-wrap:break-word;font-kerning:none;font-variant-ligatures:none}pre span[aria-hidden="true"]{display:block;line-height:1;letter-spacing:0;word-spacing:0;white-space:pre;font-family:"Sprts Braille","Sprts Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-kerning:none;font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}a{color:var(--link)}pre a{color:var(--link);font-weight:bold;text-decoration:none}pre a:hover{text-decoration:underline;text-underline-offset:2px}.dim{color:var(--muted)}.live{color:var(--live);font-weight:bold}.upcoming{color:var(--up)}.win{color:var(--win);font-weight:bold}.nobr{white-space:nowrap}nav{margin-top:14px;font:14px "Sprts Mono",ui-monospace,monospace}nav a{margin-right:16px;padding:6px 2px}.logo-home{display:block;width:114px;height:30px;margin:0 0 10px;line-height:0;color:var(--ink)}.logo-home svg{display:block;width:114px;height:30px}a:focus-visible{outline:2px solid var(--link);outline-offset:2px}h1{margin:0;padding:0;font:inherit}.skip-link{position:absolute;left:-9999px;top:0;padding:8px;background:var(--bg);color:var(--link)}.skip-link:focus{position:static}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}@media(max-width:480px){main{padding:12px 8px}pre{font-size:13px}.logo-home{width:95px;height:25px;margin-bottom:8px}.logo-home svg{width:95px;height:25px}}@media(prefers-contrast:more){.live{font-weight:900;text-decoration:underline}}</style>
+    ;
 
 /// Site mark: 8x8 pixel S in chunky rects on a dark rounded square —
 /// the tinygrad/pi.dev kind of minimal geometric favicon, in our own
@@ -1625,17 +1760,12 @@ pub const favicon_svg =
     \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" shape-rendering="crispEdges"><rect width="64" height="64" fill="#0d0e10"/><g transform="translate(2,24) scale(0.3158)" fill="#f2f3f4"><polygon points="0,10 20,10 20,20 0,20" /><polygon points="0,20 30,20 30,30 0,30" /><polygon points="10,30 30,30 30,40 10,40" /><polygon points="40,10 50,10 50,50 40,50" /><polygon points="40,10 70,10 70,20 40,20" /><polygon points="60,20 70,20 70,40 60,40" /><polygon points="40,30 70,30 70,40 40,40" /><polygon points="80,10 90,10 90,40 80,40" /><polygon points="80,10 110,10 110,20 80,20" /><polygon points="130,40 130,20 120,20 120,10 130,10 130,0 140,0 140,10 150,10 150,20 140,20 140,30 150,30 150,40" /><polygon points="160,10 180,10 180,20 160,20" /><polygon points="160,20 190,20 190,30 160,30" /><polygon points="170,30 190,30 190,40 170,40" /></g></svg>
 ;
 
-/// Pixel wordmark `sprts` (lowercase, chunky rects like the
-/// favicon): transparent backgrounds so the page shows through.
-/// `logo_dark_svg` carries light ink for dark surfaces,
-/// `logo_light_svg` dark ink for light surfaces; the home page
-/// shows one or the other via the theme-swap classes below.
-pub const logo_dark_svg =
-    \\<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 210 70" width="120" shape-rendering="crispEdges" fill="#f2f3f4"><polygon points="0,10 20,10 20,20 0,20" /><polygon points="0,20 30,20 30,30 0,30" /><polygon points="10,30 30,30 30,40 10,40" /><polygon points="40,10 50,10 50,50 40,50" /><polygon points="40,10 70,10 70,20 40,20" /><polygon points="60,20 70,20 70,40 60,40" /><polygon points="40,30 70,30 70,40 40,40" /><polygon points="80,10 90,10 90,40 80,40" /><polygon points="80,10 110,10 110,20 80,20" /><polygon points="130,40 130,20 120,20 120,10 130,10 130,0 140,0 140,10 150,10 150,20 140,20 140,30 150,30 150,40" /><polygon points="160,10 180,10 180,20 160,20" /><polygon points="160,20 190,20 190,30 160,30" /><polygon points="170,30 190,30 190,40 170,40" /></svg>
-;
-
-pub const logo_light_svg =
-    \\<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 210 70" width="120" shape-rendering="crispEdges" fill="#1c2420"><polygon points="0,10 20,10 20,20 0,20" /><polygon points="0,20 30,20 30,30 0,30" /><polygon points="10,30 30,30 30,40 10,40" /><polygon points="40,10 50,10 50,50 40,50" /><polygon points="40,10 70,10 70,20 40,20" /><polygon points="60,20 70,20 70,40 60,40" /><polygon points="40,30 70,30 70,40 40,40" /><polygon points="80,10 90,10 90,40 80,40" /><polygon points="80,10 110,10 110,20 80,20" /><polygon points="130,40 130,20 120,20 120,10 130,10 130,0 140,0 140,10 150,10 150,20 140,20 140,30 150,30 150,40" /><polygon points="160,10 180,10 180,20 160,20" /><polygon points="160,20 190,20 190,30 160,30" /><polygon points="170,30 190,30 190,40 170,40" /></svg>
+/// Pixel wordmark with a tight intrinsic box. Explicit width and height plus
+/// `display:block` in `page_style` avoid the inline-SVG baseline and default
+/// 150px replaced-element height differences seen across mobile engines.
+/// `currentColor` follows the shared theme without duplicate DOM nodes.
+pub const logo_svg =
+    \\<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 190 50" width="114" height="30" shape-rendering="crispEdges" fill="currentColor"><polygon points="0,10 20,10 20,20 0,20" /><polygon points="0,20 30,20 30,30 0,30" /><polygon points="10,30 30,30 30,40 10,40" /><polygon points="40,10 50,10 50,50 40,50" /><polygon points="40,10 70,10 70,20 40,20" /><polygon points="60,20 70,20 70,40 60,40" /><polygon points="40,30 70,30 70,40 40,40" /><polygon points="80,10 90,10 90,40 80,40" /><polygon points="80,10 110,10 110,20 80,20" /><polygon points="130,40 130,20 120,20 120,10 130,10 130,0 140,0 140,10 150,10 150,20 140,20 140,30 150,30 150,40" /><polygon points="160,10 180,10 180,20 160,20" /><polygon points="160,20 190,20 190,30 160,30" /><polygon points="170,30 190,30 190,40 170,40" /></svg>
 ;
 /// Footer theme toggle: a single localStorage key persists the choice;
 /// without one the OS preference wins (matchMedia before first paint, so
@@ -1727,8 +1857,8 @@ test "text renderer draws a document and no HTML" {
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -1766,14 +1896,14 @@ test "text renderer draws a document and no HTML" {
                     .{ .id = "h", .name = "Home", .abbreviation = "HME", .score = "5", .winner = true },
                 },
             },
-            // Scheduled tail keeps the board mixed so the duel renders
-            // its rich card (an all-final board goes compact).
+            // Live tail keeps the board rich so the duel renders its
+            // full card (a pre/post board with no live games goes compact).
             .{
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -1863,15 +1993,15 @@ test "HTML pages link and never carry ANSI" {
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
     };
     const page = try scoreHtml(std.testing.allocator, board, null, null);
     defer std.testing.allocator.free(page);
-    try std.testing.expect(std.mem.indexOf(u8, page, "<pre>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<pre") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb?date=2026-09-05\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/api/v1/mlb?date=2026-09-06\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "Final &lt;OT&gt;") != null);
@@ -1892,11 +2022,11 @@ test "HTML pages link and never carry ANSI" {
 
     const homepage = try homeHtml(std.testing.allocator);
     defer std.testing.allocator.free(homepage);
-    // Pixel mark above the table, outside the plaintext block: both
-    // theme variants ride along, CSS shows exactly one.
+    // Pixel mark above the table, outside the plaintext block: one SVG
+    // inherits the active theme color.
     try std.testing.expect(std.mem.indexOf(u8, homepage, home_logo_mark) != null);
-    try std.testing.expect(std.mem.indexOf(u8, homepage, "logo-dark") != null);
-    try std.testing.expect(std.mem.indexOf(u8, homepage, "logo-light") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, homepage, "<svg aria-hidden=\"true\""));
+    try std.testing.expect(std.mem.indexOf(u8, homepage, "fill=\"currentColor\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, homepage, "<a href=\"/mlb\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, homepage, "<a href=\"/docs\">docs</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, homepage, "<a href=\"/openapi.json\">spec</a>") != null);
@@ -2130,10 +2260,9 @@ test "web accessibility: names, focus, art, targets, live, headings, links" {
     const page = try scoreHtml(std.testing.allocator, board, null, null);
     defer std.testing.allocator.free(page);
 
-    // 1. Logo link has an accessible name; theme SVGs hide from AT.
+    // 1. Logo link has an accessible name; its decorative SVG hides from AT.
     try std.testing.expect(std.mem.indexOf(u8, page, "aria-label=\"sprts home\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logo_dark_svg, "aria-hidden=\"true\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logo_light_svg, "aria-hidden=\"true\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logo_svg, "aria-hidden=\"true\"") != null);
 
     // 2. Keyboard focus is visible.
     try std.testing.expect(std.mem.indexOf(u8, page_style, "a:focus-visible{outline:2px solid var(--link);outline-offset:2px}") != null);
@@ -2233,8 +2362,8 @@ test "scoreHtml art rows stay pos-indexed and unlinked" {
                 .id = "10",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -2339,6 +2468,132 @@ test "scoreHtml narrow width keeps links and layout" {
     try expectVisiblePreText(page, board, 40, 2);
 }
 
+test "mobile widths keep rows fitted with the zone glued" {
+    // Narrow-phone battery: the 52-column minimum clamps width 40 up, and
+    // no emitted row may exceed its effective width or strand the zone
+    // label on its own line. `tz.zoneTag` stays generic (`ET`) and the
+    // kickoff keeps its time and zone on one row at every size.
+    const arena = std.testing.allocator;
+    const board: domain.Scoreboard = .{
+        .league = "nfl",
+        .league_name = "NFL",
+        .date = "2026-09-13",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "1",
+                .slug = "dal-nyg",
+                .name = "DAL at NYG",
+                .starts_at = "2026-09-14T00:20Z",
+                .state = "pre",
+                .status = "9/13 - 8:20 PM EDT",
+                .participants = &.{
+                    .{ .id = "a", .name = "Dallas Cowboys", .abbreviation = "DAL", .score = "", .winner = false, .home_away = "away" },
+                    .{ .id = "h", .name = "New York Giants", .abbreviation = "NYG", .score = "", .winner = false, .home_away = "home" },
+                },
+            },
+            // Live tail keeps the board rich so the zone status renders
+            // its full card row (a pre/post board goes compact).
+            .{
+                .id = "2",
+                .name = "Later",
+                .starts_at = "2026-09-13T23:00Z",
+                .state = "in",
+                .status = "Q3 0:00",
+                .participants = &.{},
+            },
+        },
+    };
+    for ([_]u16{ 40, 52, 80, 200 }) |width| {
+        const effective: usize = @min(@max(width, 52), 200);
+        const body = try textWithZoneArt(arena, board, false, width, null, .et, true);
+        defer arena.free(body);
+        // Heading names its zone on one fitted row.
+        try std.testing.expect(std.mem.indexOf(u8, body, "NFL  2026-09-13 ET") != null);
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        var rows: usize = 0;
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            rows += 1;
+            try std.testing.expect(table.textCells(line) <= effective);
+            // No orphaned zone token: no row is a bare zone, and the
+            // kickoff keeps its time and zone on the same row.
+            try std.testing.expect(!isZoneToken(std.mem.trim(u8, line, " ")));
+            if (std.mem.indexOf(u8, line, "8:20 PM") != null) {
+                try std.testing.expect(std.mem.indexOf(u8, line, "EDT") != null);
+            }
+        }
+        try std.testing.expect(rows > 0);
+        _ = try std.unicode.Utf8View.init(body);
+    }
+}
+
+test "mobile html glues the zone and stays narrow-friendly" {
+    // The kickoff status `9/13 - 8:20 PM ET` keeps `PM ET` in one
+    // `white-space:nowrap` span so phones never strand the zone; the page
+    // head still carries the viewport meta and the `<pre>` still wraps
+    // instead of scrolling sideways. Glue adds no visible text.
+    const arena = std.testing.allocator;
+    const board: domain.Scoreboard = .{
+        .league = "nfl",
+        .league_name = "NFL",
+        .date = "2026-09-13",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "1",
+                .slug = "dal-nyg",
+                .name = "DAL at NYG",
+                .starts_at = "2026-09-14T00:20Z",
+                .state = "pre",
+                .status = "9/13 - 8:20 PM ET",
+                .participants = &.{
+                    .{ .id = "a", .name = "Dallas Cowboys", .abbreviation = "DAL", .score = "", .winner = false, .home_away = "away" },
+                    .{ .id = "h", .name = "New York Giants", .abbreviation = "NYG", .score = "", .winner = false, .home_away = "home" },
+                },
+            },
+            .{
+                .id = "2",
+                .name = "Later",
+                .starts_at = "2026-09-13T23:00Z",
+                .state = "in",
+                .status = "Q3 0:00",
+                .participants = &.{},
+            },
+        },
+    };
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "name=\"viewport\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "width=device-width") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<span class=\"nobr\">PM ET</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, ".nobr{white-space:nowrap}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "white-space:pre-wrap;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "overflow:hidden") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, null);
+    _ = try std.unicode.Utf8View.init(page);
+}
+
+test "query-param nav links in html, stays plain in text" {
+    // Prev/next `?date=` footer halves are real links on the web with the
+    // same hrefs and the same visible text; the CLI bytes stay exactly the
+    // plain `/mlb?date=…` line they always were.
+    const arena = std.testing.allocator;
+    const board = testBoard();
+    const body = try text(arena, board, false, null, null);
+    defer arena.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "/mlb?date=2026-09-05    /mlb?date=2026-09-07") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "<a href") == null);
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb?date=2026-09-05\" rel=\"prev\" aria-label=\"previous day\">/mlb?date=2026-09-05</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/mlb?date=2026-09-07\" rel=\"next\" aria-label=\"next day\">/mlb?date=2026-09-07</a>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, null);
+    _ = try std.unicode.Utf8View.init(page);
+}
+
 test "empty abbreviations emit no team link, text and HTML" {
     // Name-only athletes (tennis): no abbreviation, so no team page to
     // point at. The text pointer keeps the game link alone; the HTML
@@ -2366,8 +2621,8 @@ test "empty abbreviations emit no team link, text and HTML" {
                 .id = "182773",
                 .name = "Later",
                 .starts_at = "2026-09-10T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -2403,6 +2658,156 @@ test "page style is plaintext: no buttons, pre always scrolls" {
     try std.testing.expect(std.mem.indexOf(u8, page_style, "data-theme") != null);
 }
 
+test "braille art rows keep a line-height-1 block span rule in the page style" {
+    // Color art rows render as `<span aria-hidden="true">` blocks (see
+    // `writeColorArtRow`); the page style must pin those spans to
+    // `display:block` + `line-height:1` with the designated braille face
+    // first (self-hosted Adwaita Mono braille subset, uniform advance)
+    // and no kerning/ligatures, so braille cells never drift apart.
+    // (Wrapping plain mono art rows in spans is explicitly deferred.)
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "pre span[aria-hidden=\"true\"]{display:block;line-height:1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "font-family:\"Sprts Braille\",\"Sprts Mono\",ui-monospace,SFMono-Regular,Menlo,Consolas,\"DejaVu Sans Mono\",monospace;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "font-kerning:none;font-variant-ligatures:none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "\"liga\" 0,\"calt\" 0") != null);
+    // The rule ships inside a rendered page, not just the style const.
+    const board: domain.Scoreboard = .{ .league = "mlb", .league_name = "MLB", .date = "2026-09-06", .source = "test", .games = &.{} };
+    const scoreboard = try scoreHtml(std.testing.allocator, board, null, null);
+    defer std.testing.allocator.free(scoreboard);
+    try std.testing.expect(std.mem.indexOf(u8, scoreboard, "pre span[aria-hidden=\"true\"]{display:block;line-height:1;") != null);
+}
+
+test "page pre stack leads with the self-hosted mono webfont" {
+    // Regression: `"Noto Sans Symbols 2"` is proportional and its ASCII
+    // coverage is digits-only (cmap: `0-9`, no letters, no `-/:` —
+    // verified against the shipped font file). Sitting mid-stack in the
+    // `pre` rule ahead of generic `monospace`, it stole digits on systems
+    // without the earlier mono faces while letters fell through to the
+    // terminal monospace: wide letterspaced digits (`2 0 2 6 - 0 9 - 1 3`),
+    // tight letters, broken columns. The `pre` stack now leads with the
+    // self-hosted `Sprts Mono` webfont (IBM Plex Mono splits whose Latin1
+    // file holds BOTH letters and digits, so the two can never split
+    // across faces again) and keeps the system mono stack as fallback.
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "pre{margin:0;font:16px/1.5 \"Sprts Mono\",ui-monospace,SFMono-Regular,Menlo,Consolas,\"DejaVu Sans Mono\",monospace;") != null);
+    // Scope the ban to the `pre{...}` rule: the braille art-span rule
+    // leads with its own designated braille face (art rows carry no
+    // digits/letters), as does the mobile `.nobr` zone glue.
+    const pre_at = std.mem.indexOf(u8, page_style, "pre{margin:0;").?;
+    const pre_end = std.mem.indexOfScalarPos(u8, page_style, pre_at, '}').?;
+    try std.testing.expect(std.mem.indexOf(u8, page_style[pre_at..pre_end], "Noto Sans Symbols 2") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style[pre_at..pre_end], "Sprts Braille") == null);
+    // The kept fixes stay: braille art-span block rule + nobr glue.
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "pre span[aria-hidden=\"true\"]{display:block;line-height:1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, ".nobr{white-space:nowrap}") != null);
+}
+
+test "page style embeds the self-hosted font faces with precise ranges" {
+    // Three `@font-face`s (see `fonts.font_face_css`): same-family
+    // Latin1 + Pi with disjoint unicode-ranges, plus the braille-only
+    // face. `font-display:swap` keeps first paint unblocked; every URL
+    // is a fingerprinted same-origin `/fonts/...woff2` (no CDN).
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "@font-face") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "font-display:swap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "unicode-range:U+0020-007E") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "U+2500-259F") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "U+2713") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "unicode-range:U+2800-28FF") != null);
+    for ([_][]const u8{ fonts.latin_path, fonts.pi_path, fonts.braille_path }) |path| {
+        try std.testing.expect(std.mem.indexOf(u8, page_style, path) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "http") == null);
+    // Rendered pages carry the faces: the scoreboard references every
+    // fingerprinted URL through its shared head.
+    const board: domain.Scoreboard = .{ .league = "mlb", .league_name = "MLB", .date = "2026-09-06", .source = "test", .games = &.{} };
+    const scoreboard = try scoreHtml(std.testing.allocator, board, null, null);
+    defer std.testing.allocator.free(scoreboard);
+    for ([_][]const u8{ fonts.latin_path, fonts.pi_path, fonts.braille_path }) |path| {
+        try std.testing.expect(std.mem.indexOf(u8, scoreboard, path) != null);
+    }
+}
+
+/// No `<...>` tag boundary may sit between two ASCII digits: links and
+/// spans must wrap whole digit runs, never split them, so every digit
+/// keeps its monospace advance and columns align.
+fn expectNoSplitDigits(page: []const u8) !void {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, page, i, '<')) |lt| {
+        const gt = std.mem.indexOfScalarPos(u8, page, lt, '>') orelse return error.TestUnexpectedResult;
+        const before_is_digit = lt > 0 and page[lt - 1] >= '0' and page[lt - 1] <= '9';
+        const after_is_digit = gt + 1 < page.len and page[gt + 1] >= '0' and page[gt + 1] <= '9';
+        try std.testing.expect(!(before_is_digit and after_is_digit));
+        i = gt + 1;
+    }
+}
+
+test "scoreboard html keeps digit runs contiguous" {
+    // Dates, kickoff times, and scores reach the page as unbroken runs:
+    // the date-nav halves link whole `/all?date=…` tokens, the game
+    // anchor wraps the whole status, and the `.nobr` zone glue starts on
+    // a space (never between digits).
+    const board: domain.Scoreboard = .{
+        .league = "nfl",
+        .league_name = "NFL",
+        .date = "2026-09-13",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "1",
+                .slug = "dal-nyg",
+                .name = "",
+                .starts_at = "2026-09-14T00:20Z",
+                .state = "pre",
+                .status = "9/13 - 8:20 PM ET",
+                .participants = &.{
+                    .{ .id = "a", .name = "Dallas Cowboys", .abbreviation = "DAL", .score = "", .winner = false, .home_away = "away" },
+                    .{ .id = "h", .name = "New York Giants", .abbreviation = "NYG", .score = "", .winner = false, .home_away = "home" },
+                },
+            },
+            .{
+                .id = "2",
+                .slug = "nyj-buf",
+                .name = "",
+                .starts_at = "2026-09-13T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "New York Jets", .abbreviation = "NYJ", .score = "27", .winner = true, .home_away = "away" },
+                    .{ .id = "h", .name = "Buffalo Bills", .abbreviation = "BUF", .score = "24", .winner = false, .home_away = "home" },
+                },
+            },
+            // Live tail keeps the board rich (pre/post-only goes compact).
+            .{
+                .id = "3",
+                .name = "Later",
+                .starts_at = "2026-09-13T23:00Z",
+                .state = "in",
+                .status = "Q3 1:23",
+                .participants = &.{},
+            },
+        },
+    };
+    const page = try scoreHtml(std.testing.allocator, board, null, null);
+    defer std.testing.allocator.free(page);
+    // Contiguous runs: board date, nav prev/next, kickoff date + time,
+    // scores, live clock. The zone glue rides a space boundary.
+    for ([_][]const u8{ "2026-09-13", "2026-09-12", "2026-09-14", "9/13 - 8:20", "8:20", "27", "24", "1:23" }) |run| {
+        try std.testing.expect(std.mem.indexOf(u8, page, run) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, page, "<span class=\"nobr\">PM ET</span>") != null);
+    try expectNoSplitDigits(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, null);
+
+    // Same pin through the home sibling-anchor path (game/team links
+    // split rows around abbreviations; scores ride the trailing link).
+    var results = [_]provider.LeagueResult{
+        .{ .league = leagues.find("nfl").?, .board = board },
+    };
+    const homepage = try homeHtmlLive(std.testing.allocator, "example.test", &results, "2026-09-13", false, false);
+    defer std.testing.allocator.free(homepage);
+    try std.testing.expect(std.mem.indexOf(u8, homepage, "2026-09-13") != null);
+    try expectNoSplitDigits(homepage);
+}
+
 test "footer nav ends with the theme toggle on every page" {
     const board: domain.Scoreboard = .{ .league = "mlb", .league_name = "MLB", .date = "2026-09-06", .source = "test", .games = &.{} };
     const scoreboard = try scoreHtml(std.testing.allocator, board, null, null);
@@ -2423,14 +2828,15 @@ test "footer nav ends with the theme toggle on every page" {
     try std.testing.expect(std.mem.indexOf(u8, favicon_svg, "<polygon") != null);
     try std.testing.expect(std.mem.indexOf(u8, favicon_svg, "<rect") != null);
     try std.testing.expect(std.mem.indexOf(u8, favicon_svg, "<text") == null);
-    // Wordmark variants: dark surfaces get light ink and vice versa, no
-    // fonts anywhere, theme swap rides the data-theme CSS classes.
-    try std.testing.expect(std.mem.indexOf(u8, logo_dark_svg, "#f2f3f4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logo_light_svg, "#1c2420") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logo_dark_svg, "viewBox=\"-10 -10 210 70\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logo_light_svg, "font") == null);
-    try std.testing.expect(std.mem.indexOf(u8, page_style, "logo-light") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page_style, "logo-dark") != null);
+    // The wordmark has one theme-aware SVG with an explicit, tight box.
+    try std.testing.expect(std.mem.indexOf(u8, logo_svg, "fill=\"currentColor\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logo_svg, "viewBox=\"0 0 190 50\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logo_svg, "width=\"114\" height=\"30\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logo_svg, "font") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, ".logo-home{display:block;width:114px;height:30px;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, ".logo-home svg{display:block;width:114px;height:30px}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "logo-light") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "logo-dark") == null);
     const err = try errorBody(std.testing.allocator, "nope", .html);
     defer std.testing.allocator.free(err);
     try std.testing.expect(std.mem.indexOf(u8, err, "light/dark") != null);
@@ -2777,14 +3183,14 @@ test "text renderer prints both marks side by side" {
                     .{ .id = "2", .name = "New York Mets", .abbreviation = "NYM", .score = "3", .winner = false },
                 },
             },
-            // Scheduled tail keeps the board mixed so the duel renders
-            // its rich card (an all-final board goes compact, mark-free).
+            // Live tail keeps the board rich so the duel renders its
+            // full card (a pre/post board with no live games goes compact).
             .{
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -2820,14 +3226,14 @@ test "text renderer colors marks and strips them with color=false" {
                     .{ .id = "2", .name = "New York Yankees", .abbreviation = "NYY", .score = "3", .winner = false },
                 },
             },
-            // Scheduled tail keeps the board mixed so the duel renders
-            // its rich card (an all-final board goes compact, mark-free).
+            // Live tail keeps the board rich so the duel renders its
+            // full card (a pre/post board with no live games goes compact).
             .{
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -2900,8 +3306,8 @@ test "text renderer prints no mark for teams without one" {
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -2935,8 +3341,8 @@ test "athlete-style rows show the full name with an empty abbr cell" {
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -2983,8 +3389,8 @@ test "records render after the score in team rows" {
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -3018,8 +3424,8 @@ test "multibyte names keep the frame aligned" {
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -3542,8 +3948,8 @@ fn artDuelBoard() domain.Scoreboard {
                 .id = "10",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -3613,8 +4019,8 @@ test "art off drops stacked marks and their interior blanks too" {
                 .id = "8",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -4061,11 +4467,10 @@ test "dated home parity holds for all-final past and scheduled future days" {
 }
 
 test "past scoreboard keeps records, winner colors, marks, and links" {
-    // Content contract for past dates: a mixed board from last season
-    // renders the full today treatment for its final game — records,
-    // winner tick + green, team marks, game/team links — because no
-    // renderer consults the request date, only the board in hand. (An
-    // all-final past board goes compact instead; see the all-final test.)
+    // Content contract for live boards: a board with a live game renders
+    // the full rich card for its final game — records, winner tick +
+    // green, team marks, game/team links. (A pre/post board with no live
+    // games goes compact instead; see the compact test.)
     const arena = std.testing.allocator;
     const board: domain.Scoreboard = .{
         .league = "mlb",
@@ -4085,14 +4490,15 @@ test "past scoreboard keeps records, winner colors, marks, and links" {
                     .{ .id = "2", .name = "New York Mets", .abbreviation = "NYM", .score = "3", .winner = false, .record = "74-70" },
                 },
             },
-            // Scheduled tail keeps the board mixed so the final renders
-            // its rich card (an all-final board goes compact).
+            // Live tail keeps the board rich so the final renders its
+            // full card (a pre/post board with no live games goes
+            // compact; see the compact test).
             .{
                 .id = "10",
                 .name = "Later",
                 .starts_at = "2025-09-10T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -4196,9 +4602,248 @@ test "all-final scoreboards render compact home-summary rows" {
     try expectVisiblePreText(capped_page, board, null, 1);
 }
 
+test "dated league past day renders compact home rows" {
+    // Bug 1 lock: a past all-final league day (`/{league}?date=`, no live
+    // games) reads as the homepage rows — same `view.homeGameLine`
+    // composer, same widths — with no per-game `─` rules (only the single
+    // header rule), no blank between header and first row, no braille
+    // marks, no TV/records/`game:` lines. Text and HTML stay in lockstep
+    // via the shared composers (`expectVisibleParity`).
+    const arena = std.testing.allocator;
+    const board: domain.Scoreboard = .{
+        .league = "nfl",
+        .league_name = "NFL",
+        .date = "2026-09-10",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "1",
+                .slug = "sf-lar",
+                .name = "SF at LAR",
+                .starts_at = "2026-09-10T17:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "San Francisco 49ers", .abbreviation = "SF", .score = "27", .winner = true, .home_away = "away" },
+                    .{ .id = "h", .name = "Los Angeles Rams", .abbreviation = "LAR", .score = "7", .winner = false, .home_away = "home" },
+                },
+            },
+            .{
+                .id = "2",
+                .slug = "dal-nyg",
+                .name = "DAL at NYG",
+                .starts_at = "2026-09-10T20:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "c", .name = "Dallas Cowboys", .abbreviation = "DAL", .score = "24", .winner = true, .home_away = "away" },
+                    .{ .id = "d", .name = "New York Giants", .abbreviation = "NYG", .score = "17", .winner = false, .home_away = "home" },
+                },
+            },
+        },
+    };
+    try std.testing.expect(view.boardIsPrePost(board));
+    try std.testing.expect(view.boardIsAllFinal(board));
+    const body = try text(arena, board, false, null, null);
+    defer arena.free(body);
+    // Compact rows equal the shared home composer with the same widths.
+    const widths = view.scoreboardCompactWidths(board);
+    const nfl = core.leagues.find("nfl").?;
+    for (board.games) |game| {
+        const want = try view.homeGameLine(arena, nfl, game, widths.slug_w, widths.abbr_w);
+        defer if (want) |r| arena.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, body, want.?) != null);
+    }
+    // No rich chrome: no marks, no TV, no records, no pointers.
+    try std.testing.expect(!containsBraille(body));
+    for ([_][]const u8{ "TV:", "game:", "(11-3)", "San Francisco 49ers" }) |token| {
+        try std.testing.expect(std.mem.indexOf(u8, body, token) == null);
+    }
+    // Exactly one `─` rule line (the header rule); no per-game rules.
+    var rule_lines: usize = 0;
+    var body_lines = std.mem.splitScalar(u8, body, '\n');
+    while (body_lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "─") != null) rule_lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), rule_lines);
+    // No blank between header and first row: heading, rule, then the
+    // first compact row immediately (Bug 2 exact-match).
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    const heading = lines.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, heading, "NFL  2026-09-10 ET") != null);
+    const rule = lines.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, rule, "─") != null);
+    const first_row = lines.next().?;
+    try std.testing.expect(first_row.len != 0);
+    try std.testing.expect(std.mem.startsWith(u8, first_row, "nfl"));
+    try std.testing.expect(std.mem.indexOf(u8, first_row, "SF") != null);
+    _ = try std.unicode.Utf8View.init(body);
+    // HTML lockstep: one game link per compact row, visible text equal.
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/nfl/2026-09-10/sf-lar\" id=\"game-1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/nfl/2026-09-10/dal-nyg\" id=\"game-2\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, null);
+    const seen = try view.expectVisibleParity(arena, page);
+    defer arena.free(seen);
+    try std.testing.expectEqualStrings(body, seen);
+}
+
+test "dated league future scheduled day renders compact home rows" {
+    // Bug 1 lock, future twin: an all-scheduled league day (no live
+    // games) reads as the same compact homepage rows — same composer,
+    // same single-header-rule / no-blank / no-chrome contract as the past
+    // day above. Scheduled rows keep their upcoming tint at emit time.
+    const arena = std.testing.allocator;
+    const board: domain.Scoreboard = .{
+        .league = "nfl",
+        .league_name = "NFL",
+        .date = "2026-09-18",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "3",
+                .slug = "kc-phi",
+                .name = "KC at PHI",
+                .starts_at = "2026-09-18T17:00Z",
+                .state = "pre",
+                .status = "9/18 - 8:20 PM EDT",
+                .participants = &.{
+                    .{ .id = "a", .name = "Kansas City Chiefs", .abbreviation = "KC", .score = "", .winner = false, .home_away = "away" },
+                    .{ .id = "h", .name = "Philadelphia Eagles", .abbreviation = "PHI", .score = "", .winner = false, .home_away = "home" },
+                },
+            },
+        },
+    };
+    try std.testing.expect(view.boardIsPrePost(board));
+    try std.testing.expect(!view.boardIsAllFinal(board));
+    const body = try text(arena, board, false, null, null);
+    defer arena.free(body);
+    const widths = view.scoreboardCompactWidths(board);
+    const nfl = core.leagues.find("nfl").?;
+    const want = try view.homeGameLine(arena, nfl, board.games[0], widths.slug_w, widths.abbr_w);
+    defer if (want) |r| arena.free(r);
+    try std.testing.expect(std.mem.indexOf(u8, body, want.?) != null);
+    try std.testing.expect(!containsBraille(body));
+    try std.testing.expect(std.mem.indexOf(u8, body, "TV:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "game:") == null);
+    var rule_lines: usize = 0;
+    var body_lines = std.mem.splitScalar(u8, body, '\n');
+    while (body_lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "─") != null) rule_lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), rule_lines);
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    const heading = lines.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, heading, "NFL  2026-09-18 ET") != null);
+    const rule = lines.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, rule, "─") != null);
+    const first_row = lines.next().?;
+    try std.testing.expect(first_row.len != 0);
+    try std.testing.expect(std.mem.startsWith(u8, first_row, "nfl"));
+    _ = try std.unicode.Utf8View.init(body);
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/nfl/2026-09-18/kc-phi\" id=\"game-3\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, null);
+    const seen = try view.expectVisibleParity(arena, page);
+    defer arena.free(seen);
+    try std.testing.expectEqualStrings(body, seen);
+}
+
+test "dated league mixed day height-cap keeps rows and more trailer" {
+    // Bug 1 lock, mixed twin: a post+pre day with no live games stays
+    // compact (never rich cards), height-capped with the `+N more`
+    // trailer — and every shown row still links its game view in HTML.
+    const arena = std.testing.allocator;
+    const board: domain.Scoreboard = .{
+        .league = "ncaaf",
+        .league_name = "NCAAF",
+        .date = "2026-09-12",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "1",
+                .slug = "osu-mich",
+                .name = "OSU at MICH",
+                .starts_at = "2026-09-12T16:00Z",
+                .state = "post",
+                .status = "Final",
+                .participants = &.{
+                    .{ .id = "a", .name = "Ohio State Buckeyes", .abbreviation = "OSU", .score = "31", .winner = true, .home_away = "away" },
+                    .{ .id = "h", .name = "Michigan Wolverines", .abbreviation = "MICH", .score = "28", .winner = false, .home_away = "home" },
+                },
+            },
+            .{
+                .id = "2",
+                .slug = "ala-lsu",
+                .name = "ALA at LSU",
+                .starts_at = "2026-09-12T19:00Z",
+                .state = "pre",
+                .status = "9/12 - 7:30 PM EDT",
+                .participants = &.{
+                    .{ .id = "c", .name = "Alabama Crimson Tide", .abbreviation = "ALA", .score = "", .winner = false, .home_away = "away" },
+                    .{ .id = "d", .name = "LSU Tigers", .abbreviation = "LSU", .score = "", .winner = false, .home_away = "home" },
+                },
+            },
+            .{
+                .id = "3",
+                .slug = "uga-fla",
+                .name = "UGA at FLA",
+                .starts_at = "2026-09-12T23:00Z",
+                .state = "pre",
+                .status = "9/12 - 8:00 PM EDT",
+                .participants = &.{
+                    .{ .id = "e", .name = "Georgia Bulldogs", .abbreviation = "UGA", .score = "", .winner = false, .home_away = "away" },
+                    .{ .id = "f", .name = "Florida Gators", .abbreviation = "FLA", .score = "", .winner = false, .home_away = "home" },
+                },
+            },
+        },
+    };
+    try std.testing.expect(view.boardIsPrePost(board));
+    try std.testing.expect(!view.boardIsAllFinal(board));
+    const body = try text(arena, board, false, null, 2);
+    defer arena.free(body);
+    // Two shown compact rows plus the capped trailer; the hidden game
+    // stays out of the text.
+    const widths = view.scoreboardCompactWidths(board);
+    const ncaaf = core.leagues.find("ncaaf").?;
+    for (board.games[0..2]) |game| {
+        const want = try view.homeGameLine(arena, ncaaf, game, widths.slug_w, widths.abbr_w);
+        defer if (want) |r| arena.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, body, want.?) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, body, "+1 more") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "UGA") == null);
+    try std.testing.expect(!containsBraille(body));
+    var rule_lines: usize = 0;
+    var body_lines = std.mem.splitScalar(u8, body, '\n');
+    while (body_lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "─") != null) rule_lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), rule_lines);
+    _ = try std.unicode.Utf8View.init(body);
+    // HTML lockstep: shown rows link, hidden rows don't, trailer survives
+    // with visible-text parity (the `+N more` href text).
+    const page = try scoreHtml(arena, board, null, 2);
+    defer arena.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/ncaaf/2026-09-12/osu-mich\" id=\"game-1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<a href=\"/ncaaf/2026-09-12/ala-lsu\" id=\"game-2\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "id=\"game-3\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "+1 more") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    try expectVisiblePreText(page, board, null, 2);
+    const seen = try view.expectVisibleParity(arena, page);
+    defer arena.free(seen);
+    try std.testing.expectEqualStrings(body, seen);
+}
+
 test "mixed and empty boards keep their existing forms" {
-    // Any live/scheduled game keeps the rich card; an empty board keeps
-    // its note. Both hold through text and HTML parity.
+    // Any live game keeps the rich card; an empty board keeps its note.
+    // Both hold through text and HTML parity. (Pre/post boards with no
+    // live games go compact; see the compact test.)
     const arena = std.testing.allocator;
     const mixed: domain.Scoreboard = .{
         .league = "mlb",
@@ -4222,8 +4867,8 @@ test "mixed and empty boards keep their existing forms" {
                 .id = "2",
                 .name = "Later",
                 .starts_at = "2026-09-06T23:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -4231,7 +4876,7 @@ test "mixed and empty boards keep their existing forms" {
     try std.testing.expect(!view.boardIsAllFinal(mixed));
     const rich = try text(arena, mixed, false, null, null);
     defer arena.free(rich);
-    for ([_][]const u8{ "Final", "AWY", "HME", "game: /mlb/2026-09-06/awy-hme", "Scheduled", "Later" }) |token| {
+    for ([_][]const u8{ "Final", "AWY", "HME", "game: /mlb/2026-09-06/awy-hme", "Top 7th", "Later" }) |token| {
         try std.testing.expect(std.mem.indexOf(u8, rich, token) != null);
     }
     const rich_page = try scoreHtml(arena, mixed, null, null);
@@ -4289,8 +4934,8 @@ test "scoreboard hostile fixture keeps text and HTML visible text equal" {
                 .id = "3",
                 .name = "Rain-delayed <i>showcase</i> & friends",
                 .starts_at = "2026-09-06T19:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .participants = &.{},
             },
         },
@@ -4371,8 +5016,8 @@ fn familyScoreboard() domain.Scoreboard {
                 .id = "11",
                 .name = "Rain-delayed <showcase> & friends",
                 .starts_at = "2026-09-06T19:00Z",
-                .state = "pre",
-                .status = "Scheduled",
+                .state = "in",
+                .status = "Top 7th",
                 .network = "ESPN+",
                 .participants = &.{},
             },
@@ -4451,14 +5096,15 @@ test "family scoreboard per-league boards keep TV parity" {
                     .network = family.network,
                     .participants = &.{ family.away, family.home },
                 },
-                // Scheduled tail keeps the board mixed so the final
-                // renders its rich card (an all-final board goes compact).
+                // Live tail keeps the board rich so the final
+                // renders its full card (a pre/post board with no live
+                // games goes compact).
                 .{
                     .id = "2",
                     .name = "Later",
                     .starts_at = "2026-09-06T23:00Z",
-                    .state = "pre",
-                    .status = "Scheduled",
+                    .state = "in",
+                    .status = "Top 7th",
                     .participants = &.{},
                 },
             },
@@ -4477,4 +5123,222 @@ test "family scoreboard per-league boards keep TV parity" {
         try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
         try expectVisiblePreText(page, board, null, null);
     }
+}
+
+test "dated home skips fully-skipped sections without stray blanks" {
+    // A section whose every game is nothing-to-show (nameless,
+    // participant-free, so `view.homeGameLine` stays null) opens no bare
+    // header: the inter-section breather must join the neighboring
+    // sections directly, never land under a header or trail a section.
+    // Fixture: one-game NFL final between two one-game finals, with a
+    // fully-skipped NCAAM section in the middle, through the dated path.
+    const arena = std.testing.allocator;
+    const day = "2026-09-10";
+    const mlb_game: domain.Game = .{
+        .id = "2",
+        .name = "TB at ATL",
+        .starts_at = "2026-09-10T17:00Z",
+        .state = "post",
+        .status = "Final",
+        .participants = &.{
+            .{ .id = "c", .name = "Tampa Bay Rays", .abbreviation = "TB", .score = "1", .winner = false, .home_away = "away" },
+            .{ .id = "d", .name = "Atlanta Braves", .abbreviation = "ATL", .score = "3", .winner = true, .home_away = "home" },
+        },
+    };
+    const stub_game: domain.Game = .{
+        .id = "9",
+        .name = "",
+        .starts_at = "",
+        .state = "post",
+        .status = "Final",
+        .participants = &.{},
+    };
+    const nfl_game: domain.Game = .{
+        .id = "1",
+        .name = "SF at LAR",
+        .starts_at = "2026-09-10T17:00Z",
+        .state = "post",
+        .status = "Final",
+        .participants = &.{
+            .{ .id = "a", .name = "San Francisco 49ers", .abbreviation = "SF", .score = "27", .winner = true, .home_away = "away" },
+            .{ .id = "h", .name = "Los Angeles Rams", .abbreviation = "LAR", .score = "7", .winner = false, .home_away = "home" },
+        },
+    };
+    // The stub composes to nothing, so the middle section must vanish.
+    try std.testing.expect(try view.homeGameLine(arena, core.leagues.find("ncaam").?, stub_game, 5, 3) == null);
+    const mlb_board: domain.Scoreboard = .{ .league = "mlb", .league_name = "MLB", .date = day, .source = "test", .games = &.{mlb_game} };
+    const ncaam_board: domain.Scoreboard = .{ .league = "ncaam", .league_name = "NCAA Men's Basketball", .date = day, .source = "test", .games = &.{stub_game} };
+    const nfl_board: domain.Scoreboard = .{ .league = "nfl", .league_name = "NFL", .date = day, .source = "test", .games = &.{nfl_game} };
+    const results = [_]provider.LeagueResult{
+        .{ .league = core.leagues.find("mlb").?, .board = mlb_board },
+        .{ .league = core.leagues.find("ncaam").?, .board = ncaam_board },
+        .{ .league = core.leagues.find("nfl").?, .board = nfl_board },
+    };
+    const dated = try homeLive(arena, false, "example.test", &results, day, true, true);
+    defer arena.free(dated);
+    // Exact join: the MLB last row, exactly one breather, then the NFL
+    // header immediately followed by its single game row. Page-wide
+    // widths count the stub board's slug (`ncaam`), so the slug column
+    // is 5 wide here.
+    try std.testing.expect(std.mem.indexOf(u8, dated, "mlb   TB    1 @ ATL   3 ✓       Final\n\nNFL  09-10\nnfl   SF   27 @ LAR   7 ✓       Final\n") != null);
+    // The skipped section leaves no header and no extra breather behind.
+    try std.testing.expect(std.mem.indexOf(u8, dated, "NCAAM") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dated, "NCAA Men") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dated, "\n\n\n") == null);
+    // Every section header is immediately followed by its first row:
+    // no blank between a header and its row, no trailing blank inside
+    // a section.
+    var lines = std.mem.splitScalar(u8, dated, '\n');
+    var prev_is_header = false;
+    while (lines.next()) |line| {
+        if (prev_is_header) try std.testing.expect(line.len != 0);
+        prev_is_header = std.mem.indexOf(u8, line, "  09-10") != null;
+    }
+    // No empty and no failed boards here, so the dated flag selects
+    // nothing: byte-identical to the today view.
+    const today = try homeLive(arena, false, "example.test", &results, day, true, false);
+    defer arena.free(today);
+    try std.testing.expectEqualStrings(today, dated);
+    _ = try std.unicode.Utf8View.init(dated);
+}
+
+test "mlb scoreboard links prefer slugs, numeric fallback still resolves" {
+    // End to end through the provider: an ESPN-shaped MLB slate stamps
+    // day-unique slugs, and every emitted game link rides them — the text
+    // `game:` pointers and the HTML status anchors alike. Rows without a
+    // stamped slug keep the legacy numeric address, which still parses as
+    // the game route. Fixtures only, no live ESPN.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const mlb = core.leagues.find("mlb").?;
+    const fixture =
+        \\{"events":[{"id":"401816828","name":"Minnesota Twins at Detroit Tigers","date":"2026-09-09T17:00Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"401816828","date":"2026-09-09T17:00Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitors":[{"homeAway":"away","score":"4","winner":true,"team":{"id":"5","displayName":"Minnesota Twins","abbreviation":"MIN"}},{"homeAway":"home","score":"2","winner":false,"team":{"id":"6","displayName":"Detroit Tigers","abbreviation":"DET"}}]}]},{"id":"401816829","name":"Atlanta Braves at Philadelphia Phillies","date":"2026-09-09T23:00Z","status":{"type":{"state":"in","shortDetail":"Top 7th"}},"competitions":[{"id":"401816829","date":"2026-09-09T23:00Z","status":{"type":{"state":"in","shortDetail":"Top 7th"}},"competitors":[{"homeAway":"away","score":"3","winner":false,"team":{"id":"15","displayName":"Atlanta Braves","abbreviation":"ATL"}},{"homeAway":"home","score":"3","winner":false,"team":{"id":"22","displayName":"Philadelphia Phillies","abbreviation":"PHI"}}]}]},{"id":"401816830","name":"Minnesota Twins at Detroit Tigers","date":"2026-09-10T00:30Z","status":{"type":{"state":"pre","shortDetail":"10:30 PM ET"}},"competitions":[{"id":"401816830","date":"2026-09-10T00:30Z","status":{"type":{"state":"pre","shortDetail":"10:30 PM ET"}},"competitors":[{"homeAway":"away","score":"","winner":false,"team":{"id":"5","displayName":"Minnesota Twins","abbreviation":"MIN"}},{"homeAway":"home","score":"","winner":false,"team":{"id":"6","displayName":"Detroit Tigers","abbreviation":"DET"}}]}]}]}
+    ;
+    const board = try provider.parseAndNormalize(arena, mlb, "2026-09-09", fixture);
+    try std.testing.expectEqual(@as(usize, 3), board.games.len);
+    try std.testing.expectEqualStrings("min-det", board.games[0].slug);
+    try std.testing.expectEqualStrings("atl-phi", board.games[1].slug);
+    try std.testing.expectEqualStrings("min-det-2", board.games[2].slug);
+    // The live game keeps rich cards, so every game owns a text pointer.
+    const body = try text(arena, board, false, null, null);
+    defer arena.free(body);
+    for ([_][]const u8{
+        "game: /mlb/2026-09-09/min-det",
+        "game: /mlb/2026-09-09/atl-phi",
+        "game: /mlb/2026-09-09/min-det-2",
+    }) |pointer| try std.testing.expect(std.mem.indexOf(u8, body, pointer) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "game: /mlb/401816828") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "game: /mlb/401816829") == null);
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    for ([_][]const u8{
+        "<a href=\"/mlb/2026-09-09/min-det\" id=\"game-401816828\">",
+        "<a href=\"/mlb/2026-09-09/atl-phi\" id=\"game-401816829\">",
+        "<a href=\"/mlb/2026-09-09/min-det-2\" id=\"game-401816830\">",
+    }) |anchor| try std.testing.expect(std.mem.indexOf(u8, page, anchor) != null);
+    // Every pretty href parses to the date alias (never not_found) and
+    // resolves back to its own game through the provider lookup.
+    const want_alias = [_]struct { href: []const u8, id: []const u8, n: ?u16 }{
+        .{ .href = "/mlb/2026-09-09/min-det", .id = "401816828", .n = null },
+        .{ .href = "/mlb/2026-09-09/atl-phi", .id = "401816829", .n = null },
+        .{ .href = "/mlb/2026-09-09/min-det-2", .id = "401816830", .n = 2 },
+    };
+    for (want_alias) |want| {
+        const route = router.parse(want.href);
+        try std.testing.expect(route == .date_alias);
+        try std.testing.expect(route.date_alias.n == want.n);
+        const found = provider.findGameByMatchupN(board, route.date_alias.away, route.date_alias.home, route.date_alias.n orelse 1).?;
+        try std.testing.expectEqualStrings(want.id, found.id);
+    }
+    // Slug absent (hand-built rows): the numeric fallback emits in text
+    // and HTML, and the numeric URL still parses as the game route.
+    const bare_board: domain.Scoreboard = .{
+        .league = "mlb",
+        .league_name = "MLB",
+        .date = "2026-09-09",
+        .source = "test",
+        .games = &.{
+            .{
+                .id = "9",
+                .name = "Away at Home",
+                .starts_at = "2026-09-09T17:00Z",
+                .state = "in",
+                .status = "Top 7th",
+                .participants = &.{
+                    .{ .id = "a", .name = "Away", .abbreviation = "AWY", .score = "0", .winner = false },
+                    .{ .id = "h", .name = "Home", .abbreviation = "HME", .score = "1", .winner = false },
+                },
+            },
+        },
+    };
+    const bare_body = try text(arena, bare_board, false, null, null);
+    defer arena.free(bare_body);
+    try std.testing.expect(std.mem.indexOf(u8, bare_body, "game: /mlb/9") != null);
+    const bare_page = try scoreHtml(arena, bare_board, null, null);
+    defer arena.free(bare_page);
+    try std.testing.expect(std.mem.indexOf(u8, bare_page, "<a href=\"/mlb/9\" id=\"game-9\">") != null);
+    const numeric = router.parse("/mlb/401816828");
+    try std.testing.expect(numeric == .game);
+    try std.testing.expectEqualStrings("401816828", numeric.game.id);
+    const bare_numeric = router.parse("/mlb/9");
+    try std.testing.expect(bare_numeric == .game);
+    _ = try std.unicode.Utf8View.init(body);
+    _ = try std.unicode.Utf8View.init(page);
+}
+
+test "ucl dated board links render routable end to end" {
+    // The `?`-abbreviation slug fix, verified through the renderers: a UCL
+    // dated board (duels plus a placeholder side with no abbreviation)
+    // renders text and HTML from fixtures, and every game row link is
+    // non-empty, `?`-free, and parses to a route the provider resolves
+    // back to its own game (never not_found). Fixtures only, no live ESPN.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ucl = core.leagues.find("ucl").?;
+    const fixture =
+        \\{"events":[{"id":"401915444","name":"AS Roma at Fenerbahce","date":"2026-09-10T16:45Z","status":{"type":{"state":"post","shortDetail":"FT"}},"competitions":[{"id":"401915444","date":"2026-09-10T16:45Z","status":{"type":{"state":"post","shortDetail":"FT"}},"competitors":[{"homeAway":"away","score":"1","winner":false,"team":{"id":"104","displayName":"AS Roma","abbreviation":"ROMA"}},{"homeAway":"home","score":"1","winner":false,"team":{"id":"436","displayName":"Fenerbahce","abbreviation":"FEN"}}]}]},{"id":"401915443","name":"Bodo/Glimt at Bayern Munich","date":"2026-09-10T19:00Z","status":{"type":{"state":"post","shortDetail":"FT"}},"competitions":[{"id":"401915443","date":"2026-09-10T19:00Z","status":{"type":{"state":"post","shortDetail":"FT"}},"competitors":[{"homeAway":"away","score":"0","winner":false,"team":{"id":"2980","displayName":"Bodo/Glimt","abbreviation":"BODO"}},{"homeAway":"home","score":"5","winner":true,"team":{"id":"132","displayName":"Bayern Munich","abbreviation":"MUN"}}]}]},{"id":"9001","name":"Known at Mystery","date":"2026-09-10T19:00Z","status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"competitions":[{"id":"9001","date":"2026-09-10T19:00Z","status":{"type":{"state":"pre","shortDetail":"Scheduled"}},"competitors":[{"homeAway":"away","score":"","winner":false,"team":{"id":"1","displayName":"Known FC","abbreviation":"KNO"}},{"homeAway":"home","score":"","winner":false,"team":{"id":"2","displayName":"Mystery FC"}}]}]},{"id":"9002","name":"Paris SG at Atletico","date":"2026-09-10T21:00Z","status":{"type":{"state":"in","shortDetail":"2H 60'"}},"competitions":[{"id":"9002","date":"2026-09-10T21:00Z","status":{"type":{"state":"in","shortDetail":"2H 60'"}},"competitors":[{"homeAway":"away","score":"1","winner":false,"team":{"id":"10","displayName":"Paris SG","abbreviation":"PSG"}},{"homeAway":"home","score":"0","winner":false,"team":{"id":"11","displayName":"Atletico","abbreviation":"ATM"}}]}]}]}
+    ;
+    const board = try provider.parseAndNormalize(arena, ucl, "2026-09-10", fixture);
+    try std.testing.expectEqual(@as(usize, 4), board.games.len);
+    // The live game keeps rich cards, so every game owns a text pointer.
+    const body = try text(arena, board, false, null, null);
+    defer arena.free(body);
+    const page = try scoreHtml(arena, board, null, null);
+    defer arena.free(page);
+    for (board.games) |game| {
+        const href = try domain.gameHref(arena, board.league, board.date, game);
+        defer arena.free(href);
+        try std.testing.expect(href.len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, href, "?") == null);
+        try std.testing.expect(std.mem.indexOf(u8, game.slug, "?") == null);
+        const route = router.parse(href);
+        try std.testing.expect(route != .not_found);
+        if (route == .date_alias) {
+            const found = provider.findGameByMatchupN(board, route.date_alias.away, route.date_alias.home, route.date_alias.n orelse 1).?;
+            try std.testing.expectEqualStrings(game.id, found.id);
+        } else if (route == .date_event) {
+            const found = provider.findGameByOrdinal(board, route.date_event.n).?;
+            try std.testing.expectEqualStrings(game.id, found.id);
+        } else {
+            try std.testing.expect(false);
+        }
+        // Both surfaces carry the link: the text pointer and the HTML
+        // status anchor (with the numeric anchor id).
+        const pointer = try std.fmt.allocPrint(arena, "game: {s}", .{href});
+        defer arena.free(pointer);
+        try std.testing.expect(std.mem.indexOf(u8, body, pointer) != null);
+        const anchor = try std.fmt.allocPrint(arena, "<a href=\"{s}\" id=\"game-{s}\">", .{ href, game.id });
+        defer arena.free(anchor);
+        try std.testing.expect(std.mem.indexOf(u8, page, anchor) != null);
+    }
+    // Spot pins: duels ride the pair, the placeholder rides the ordinal.
+    try std.testing.expectEqualStrings("roma-fen", board.games[0].slug);
+    try std.testing.expectEqualStrings("bodo-mun", board.games[1].slug);
+    try std.testing.expectEqualStrings("event-3", board.games[2].slug);
+    try std.testing.expectEqualStrings("psg-atm", board.games[3].slug);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
+    _ = try std.unicode.Utf8View.init(body);
+    _ = try std.unicode.Utf8View.init(page);
 }

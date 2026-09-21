@@ -19,6 +19,9 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("listening on http://{s}:{d}", .{ host, listener.socket.address.getPort() });
     var nv_source = server_app.nflverse.NflverseSource.init(allocator, io, nflverse_dir);
     defer nv_source.deinit();
+    // Prime the snapshot stamp once: a missing snapshot warns once here
+    // instead of per-request (later misses degrade to debug).
+    nv_source.prime();
     const adapter: server_app.provider.EspnAdapter = .{ .allocator = allocator, .io = io, .base_url = base_url, .nflverse = &nv_source };
     var cache = server_app.native_cache.NativeCache.init(allocator, io, server_app.native_cache.realClock);
     defer cache.deinit();
@@ -415,6 +418,93 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             };
             try request.respond(redirect_body, .{ .status = status, .extra_headers = &redirect_headers });
         },
+        .team_last => |game_route| {
+            // Last-game shortcut: the live in-progress game first, else the
+            // most-recent completed game, else the team page itself — so an
+            // existing team never 404s here (unknown teams 404 like
+            // `/today`). Fresh-only, no-store, no query carried over
+            // (today-arm parity). Reuses the one `fetchTeam` schedule view;
+            // no extra upstream fetch.
+            const league = core.leagues.find(game_route.league) orelse {
+                status = .not_found;
+                try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
+                return;
+            };
+            const day = try server_app.tz.resolveDay(arena, null, now_s, .et);
+            const view = server_app.provider.fetchTeam(adapter, arena, league, game_route.abbr, day) catch |err| {
+                if (core.isNotFound(err)) {
+                    status = .not_found;
+                    try respondError(arena, request, "unknown team; see /api/v1/leagues", format, .not_found);
+                    return;
+                }
+                status = .bad_gateway;
+                std.log.warn("ESPN team request failed for {s}/{s}: {t}", .{ league.slug, game_route.abbr, err });
+                try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
+                return;
+            };
+            const dest = if (core.schedule.findLastGame(view)) |game|
+                if (game_route.api)
+                    try std.fmt.allocPrint(arena, "/api/v1/{s}/{s}", .{ league.slug, game.id })
+                else
+                    try server_app.view.scheduleGameHref(arena, league.slug, game_route.abbr, game)
+            else if (game_route.api)
+                try std.fmt.allocPrint(arena, "/api/v1/{s}/{s}", .{ league.slug, game_route.abbr })
+            else
+                try std.fmt.allocPrint(arena, "/{s}/{s}", .{ league.slug, game_route.abbr });
+            defer arena.free(dest);
+            status = .found;
+            const redirect_body = try std.fmt.allocPrint(arena, "{s}\n", .{dest});
+            defer arena.free(redirect_body);
+            const redirect_headers = [_]std.http.Header{
+                .{ .name = "location", .value = dest },
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            };
+            try request.respond(redirect_body, .{ .status = status, .extra_headers = &redirect_headers });
+        },
+        .team_next => |game_route| {
+            // Next-game shortcut: the soonest upcoming game, else the team
+            // page itself — so an existing team never 404s here (unknown
+            // teams 404 like `/today`). Fresh-only, no-store, no query
+            // carried over (today-arm parity). Reuses the one `fetchTeam`
+            // schedule view; no extra upstream fetch.
+            const league = core.leagues.find(game_route.league) orelse {
+                status = .not_found;
+                try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
+                return;
+            };
+            const day = try server_app.tz.resolveDay(arena, null, now_s, .et);
+            const view = server_app.provider.fetchTeam(adapter, arena, league, game_route.abbr, day) catch |err| {
+                if (core.isNotFound(err)) {
+                    status = .not_found;
+                    try respondError(arena, request, "unknown team; see /api/v1/leagues", format, .not_found);
+                    return;
+                }
+                status = .bad_gateway;
+                std.log.warn("ESPN team request failed for {s}/{s}: {t}", .{ league.slug, game_route.abbr, err });
+                try respondError(arena, request, "scores are temporarily unavailable", format, .bad_gateway);
+                return;
+            };
+            const dest = if (core.schedule.findNextGame(view)) |game|
+                if (game_route.api)
+                    try std.fmt.allocPrint(arena, "/api/v1/{s}/{s}", .{ league.slug, game.id })
+                else
+                    try server_app.view.scheduleGameHref(arena, league.slug, game_route.abbr, game)
+            else if (game_route.api)
+                try std.fmt.allocPrint(arena, "/api/v1/{s}/{s}", .{ league.slug, game_route.abbr })
+            else
+                try std.fmt.allocPrint(arena, "/{s}/{s}", .{ league.slug, game_route.abbr });
+            defer arena.free(dest);
+            status = .found;
+            const redirect_body = try std.fmt.allocPrint(arena, "{s}\n", .{dest});
+            defer arena.free(redirect_body);
+            const redirect_headers = [_]std.http.Header{
+                .{ .name = "location", .value = dest },
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            };
+            try request.respond(redirect_body, .{ .status = status, .extra_headers = &redirect_headers });
+        },
         .date_alias => |alias| {
             // Human game alias, date form: resolve the day (relative tokens
             // ride the request zone via tz.resolveDay, like the scoreboard),
@@ -707,6 +797,23 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             asset_headers[2] = .{ .name = "x-content-type-options", .value = "nosniff" };
             try request.respond(body, .{ .status = status, .extra_headers = asset_headers[0..] });
         },
+        .font => |font| {
+            // Self-hosted webfonts (see `fonts.zig`): fingerprinted woff2
+            // with their own content type (not a Format) — tour-asset
+            // pattern, but immutable year-long cache since the hash in
+            // the filename changes whenever the bytes do.
+            status = .ok;
+            const body = server_app.fonts.find(font.name) orelse {
+                status = .not_found;
+                try respondError(arena, request, "route not found", format, .not_found);
+                return;
+            };
+            var font_headers: [3]std.http.Header = undefined;
+            font_headers[0] = .{ .name = "content-type", .value = server_app.fonts.content_type };
+            font_headers[1] = .{ .name = "cache-control", .value = server_app.fonts.cache_control };
+            font_headers[2] = .{ .name = "x-content-type-options", .value = "nosniff" };
+            try request.respond(body, .{ .status = status, .extra_headers = font_headers[0..] });
+        },
         .teams => |teams_route| {
             // JSON-only endpoint (no text/HTML twin): the team list is a
             // picker payload for JSON clients, and no text table exists
@@ -782,6 +889,8 @@ fn routeLabel(arena: std.mem.Allocator, route: server_app.router.Route) ![]u8 {
         .team => |r| std.fmt.allocPrint(arena, "team/{s}/{s}/{s}", .{ r.league, r.abbr, r.date orelse "today" }),
         .today => |r| std.fmt.allocPrint(arena, "today/{s}/{s}", .{ r.league, r.abbr }),
         .team_game => |r| std.fmt.allocPrint(arena, "team-game/{s}/{s}", .{ r.league, r.abbr }),
+        .team_last => |r| std.fmt.allocPrint(arena, "team-last/{s}/{s}", .{ r.league, r.abbr }),
+        .team_next => |r| std.fmt.allocPrint(arena, "team-next/{s}/{s}", .{ r.league, r.abbr }),
         .date_alias => |r| std.fmt.allocPrint(arena, "date-alias/{s}/{s}", .{ r.league, r.date }),
         .week_alias => |r| std.fmt.allocPrint(arena, "week-alias/{s}/{s}", .{ r.league, r.season }),
         .date_event => |r| std.fmt.allocPrint(arena, "date-event/{s}/{s}", .{ r.league, r.date }),
@@ -789,6 +898,7 @@ fn routeLabel(arena: std.mem.Allocator, route: server_app.router.Route) ![]u8 {
         .standings => |r| std.fmt.allocPrint(arena, "standings/{s}", .{r.league}),
         .tour => |r| if (r.league) |slug| try std.fmt.allocPrint(arena, "tour/{s}", .{slug}) else arena.dupe(u8, "tour"),
         .tour_asset => |r| std.fmt.allocPrint(arena, "tour-asset/{s}", .{r.name}),
+        .font => |r| std.fmt.allocPrint(arena, "font/{s}", .{r.name}),
         .teams => |r| std.fmt.allocPrint(arena, "teams/{s}", .{r.league}),
     };
 }

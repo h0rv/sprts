@@ -1,5 +1,6 @@
 const std = @import("std");
 const dates = @import("sprts_core").date;
+const fonts = @import("fonts.zig");
 
 pub const Format = enum { text, html, json };
 
@@ -75,6 +76,30 @@ pub const TodayRoute = struct {
 /// no-store, numeric id resolution, `/api/v1/` twin keeps the id).
 /// Display flags are meaningless on a redirect and stay unset.
 pub const TeamGameRoute = struct {
+    league: []const u8,
+    abbr: []const u8,
+    api: bool,
+};
+
+/// Human shortcut: `/{league}/{abbr}/last` jumps to the team's most
+/// recent game — the live in-progress game when one is on, else the
+/// most-recent completed game — or falls back to the team page itself
+/// when the team has no completed games (never 404s for an existing
+/// team). Same redirect mechanics as `TeamGameRoute` (302, no-store,
+/// numeric id resolution, `/api/v1/` twin keeps the id). Display flags
+/// are meaningless on a redirect and stay unset.
+pub const TeamLastRoute = struct {
+    league: []const u8,
+    abbr: []const u8,
+    api: bool,
+};
+
+/// Human shortcut: `/{league}/{abbr}/next` jumps to the team's next
+/// scheduled game — the soonest upcoming row — or falls back to the team
+/// page itself when the team has nothing scheduled (never 404s for an
+/// existing team). Same redirect mechanics as `TeamGameRoute`.
+/// Display flags are meaningless on a redirect and stay unset.
+pub const TeamNextRoute = struct {
     league: []const u8,
     abbr: []const u8,
     api: bool,
@@ -183,6 +208,12 @@ pub const TourAssetRoute = struct {
     name: []const u8,
 };
 
+/// Self-hosted webfonts (`/fonts/...`): exact fingerprinted filenames
+/// only (see `fonts.zig`), anything else stays not_found.
+pub const FontRoute = struct {
+    name: []const u8,
+};
+
 pub const HomeRoute = struct {
     date: ?[]const u8,
     color: ?bool,
@@ -220,6 +251,8 @@ pub const Route = union(enum) {
     teams: TeamsRoute,
     today: TodayRoute,
     team_game: TeamGameRoute,
+    team_last: TeamLastRoute,
+    team_next: TeamNextRoute,
     date_alias: DateAliasRoute,
     week_alias: WeekAliasRoute,
     date_event: DateEventRoute,
@@ -227,6 +260,7 @@ pub const Route = union(enum) {
     standings: StandingsRoute,
     tour: TourRoute,
     tour_asset: TourAssetRoute,
+    font: FontRoute,
     help: HelpRoute,
     openapi,
     docs,
@@ -267,6 +301,11 @@ pub fn parse(target: []const u8) Route {
     if (std.mem.eql(u8, path, "/favicon.svg")) return .favicon;
     if (std.mem.eql(u8, path, "/tour-assets/xterm.min.js")) return .{ .tour_asset = .{ .name = "xterm.min.js" } };
     if (std.mem.eql(u8, path, "/tour-assets/xterm.css")) return .{ .tour_asset = .{ .name = "xterm.css" } };
+    if (std.mem.startsWith(u8, path, "/fonts/")) {
+        const name = path["/fonts/".len..];
+        if (fonts.find(name) != null) return .{ .font = .{ .name = name } };
+        return .not_found;
+    }
     if (std.mem.eql(u8, path, "/llms.txt")) return .llms;
     if (std.mem.eql(u8, path, "/api/v1/leagues") or std.mem.eql(u8, path, "/api/v1")) return .leagues;
 
@@ -294,7 +333,11 @@ pub fn parse(target: []const u8) Route {
     // Human shortcuts: /{league}/{abbr}/today redirects to the team's
     // game today (team page fallback when none); /{league}/{abbr}/game
     // redirects to the team's most relevant game (live, today, else most
-    // recent; team page fallback, never 404 for an existing team). Caught
+    // recent; team page fallback, never 404 for an existing team);
+    // /{league}/{abbr}/last redirects to the live game when one is on,
+    // else the most-recent completed game (team page fallback, never 404);
+    // /{league}/{abbr}/next redirects to the next scheduled game (team
+    // page fallback, never 404). Caught
     // before the game/team split, which only sees two segments; anything
     // deeper or different stays not_found.
     if (std.mem.indexOfScalar(u8, slug, '/')) |slash| {
@@ -325,6 +368,27 @@ pub fn parse(target: []const u8) Route {
                 !isHelpSegment(seg2) and !isStandingsSegment(seg2) and !isTeamsSegment(seg2) and !isTourSegment(seg2))
             {
                 return .{ .team_game = .{
+                    .league = league,
+                    .abbr = seg2,
+                    .api = api,
+                } };
+            }
+            // Last-game shortcut (see TeamLastRoute) and next-game
+            // shortcut (see TeamNextRoute): same reserved-word guard as
+            // `game`, so no tab or help page is shadowed.
+            if (seg2.len > 0 and std.mem.eql(u8, seg3, "last") and
+                !isHelpSegment(seg2) and !isStandingsSegment(seg2) and !isTeamsSegment(seg2) and !isTourSegment(seg2))
+            {
+                return .{ .team_last = .{
+                    .league = league,
+                    .abbr = seg2,
+                    .api = api,
+                } };
+            }
+            if (seg2.len > 0 and std.mem.eql(u8, seg3, "next") and
+                !isHelpSegment(seg2) and !isStandingsSegment(seg2) and !isTeamsSegment(seg2) and !isTourSegment(seg2))
+            {
+                return .{ .team_next = .{
                     .league = league,
                     .abbr = seg2,
                     .api = api,
@@ -1085,6 +1149,42 @@ test "game shortcut parses team scope with address family" {
     try std.testing.expectEqualStrings("PHI", parse("/mlb/PHI/game?color=0").team_game.abbr);
 }
 
+test "last and next shortcuts parse team scope with address family" {
+    const last = parse("/mlb/PHI/last").team_last;
+    try std.testing.expectEqualStrings("mlb", last.league);
+    try std.testing.expectEqualStrings("PHI", last.abbr);
+    try std.testing.expect(!last.api);
+    const last_api = parse("/api/v1/mlb/PHI/last").team_last;
+    try std.testing.expect(last_api.api);
+    try std.testing.expectEqualStrings("PHI", last_api.abbr);
+    const next = parse("/mlb/PHI/next").team_next;
+    try std.testing.expectEqualStrings("mlb", next.league);
+    try std.testing.expectEqualStrings("PHI", next.abbr);
+    try std.testing.expect(!next.api);
+    const next_api = parse("/api/v1/mlb/PHI/next").team_next;
+    try std.testing.expect(next_api.api);
+    try std.testing.expectEqualStrings("PHI", next_api.abbr);
+    // Deeper paths, wrong tails, and reserved words stay not_found.
+    try std.testing.expect(parse("/mlb/PHI/last/x") == .not_found);
+    try std.testing.expect(parse("/mlb/PHI/next/x") == .not_found);
+    try std.testing.expect(parse("/mlb/PHI/LAST") == .not_found);
+    try std.testing.expect(parse("/mlb/PHI/NEXT") == .not_found);
+    try std.testing.expect(parse("/mlb//last") == .not_found);
+    try std.testing.expect(parse("/mlb//next") == .not_found);
+    try std.testing.expect(parse("/mlb/help/last") == .not_found);
+    try std.testing.expect(parse("/mlb/standings/next") == .not_found);
+    try std.testing.expect(parse("/mlb/teams/last") == .not_found);
+    try std.testing.expect(parse("/mlb/tour/next") == .not_found);
+    // A date in the middle is not a reserved word: like `/today` it parses
+    // (dispatch 404s it as an unknown team).
+    try std.testing.expect(parse("/mlb/2026-09-09/last") == .team_last);
+    try std.testing.expect(parse("/mlb/2026-09-09/next") == .team_next);
+    // The game shortcut is untouched by its siblings.
+    try std.testing.expect(parse("/mlb/PHI/game") == .team_game);
+    try std.testing.expectEqualStrings("PHI", parse("/mlb/PHI/last?color=0").team_last.abbr);
+    try std.testing.expectEqualStrings("PHI", parse("/mlb/PHI/next?color=0").team_next.abbr);
+}
+
 test "today shortcut parses team scope with address family" {
     const short = parse("/mlb/PHI/today").today;
     try std.testing.expectEqualStrings("mlb", short.league);
@@ -1488,6 +1588,8 @@ test "art kill-switch parses off case-insensitively, anything else is on" {
     // Redirects and mark-free pages carry no art flag.
     try std.testing.expect(@TypeOf(parse("/mlb/PHI/today").today) == TodayRoute);
     try std.testing.expect(@TypeOf(parse("/mlb/PHI/game").team_game) == TeamGameRoute);
+    try std.testing.expect(@TypeOf(parse("/mlb/PHI/last").team_last) == TeamLastRoute);
+    try std.testing.expect(@TypeOf(parse("/mlb/PHI/next").team_next) == TeamNextRoute);
     try std.testing.expect(@TypeOf(parse("/").home) == HomeRoute);
 }
 
@@ -1611,4 +1713,58 @@ test "tour assets are exact vendored filenames only" {
     // Bare /tour-assets is a (unknown) league slug like /teams was:
     // the serve layer answers 404 via the league lookup.
     try std.testing.expect(parse("/tour-assets") == .scoreboard);
+}
+
+test "font routes are exact fingerprinted filenames only" {
+    // Every checked-in face resolves with its bare filename; the serve
+    // layer answers the bytes with the woff2 content type.
+    try std.testing.expect(parse("/fonts/plex-mono-latin1-e8993d94.woff2") == .font);
+    try std.testing.expect(parse("/fonts/plex-mono-pi-b8002770.woff2") == .font);
+    try std.testing.expect(parse("/fonts/adwaita-mono-braille-4fa851e7.woff2") == .font);
+    try std.testing.expectEqualStrings("plex-mono-pi-b8002770.woff2", parse("/fonts/plex-mono-pi-b8002770.woff2").font.name);
+    // Serve mapping the arms share: a parsed font route resolves to
+    // non-empty woff2 bytes under the woff2 content type (unknown names
+    // never parse here, so the arms never answer an empty 200).
+    for ([_][]const u8{
+        "/fonts/plex-mono-latin1-e8993d94.woff2",
+        "/fonts/plex-mono-pi-b8002770.woff2",
+        "/fonts/adwaita-mono-braille-4fa851e7.woff2",
+    }) |target| {
+        const body = fonts.find(parse(target).font.name).?;
+        try std.testing.expect(body.len > 1_000);
+        try std.testing.expect(std.mem.startsWith(u8, body, "wOF2"));
+    }
+    try std.testing.expectEqualStrings("font/woff2", fonts.content_type);
+    // Query strings ride along ignored (the fingerprint is the cache
+    // buster; `?v=` still serves).
+    try std.testing.expect(parse("/fonts/plex-mono-latin1-e8993d94.woff2?v=1") == .font);
+    try std.testing.expect(parse("/fonts/adwaita-mono-braille-4fa851e7.woff2/") == .font);
+    // Anything else under /fonts/ is not a face: wrong hash and wrong
+    // extension miss directly (the prefix is reserved, so these answer
+    // not_found, never a league slug).
+    try std.testing.expect(parse("/fonts/plex-mono-latin1-e8993d93.woff2") == .not_found);
+    try std.testing.expect(parse("/fonts/plex-mono-latin1-e8993d94.ttf") == .not_found);
+    try std.testing.expect(parse("/fonts/xterm.min.js") == .not_found);
+    // Bare /fonts (slash or not) is an (unknown) league slug like
+    // /tour-assets was: the serve layer answers 404 via the league lookup.
+    try std.testing.expect(parse("/fonts/") == .scoreboard);
+    try std.testing.expect(parse("/fonts") == .scoreboard);
+}
+
+test "numeric game URLs resolve while slug aliases stay canonical" {
+    // The legacy numeric address keeps rendering: all digits route to the
+    // game view (slug or no slug on the payload).
+    const numeric = parse("/mlb/401816895").game;
+    try std.testing.expectEqualStrings("mlb", numeric.league);
+    try std.testing.expectEqualStrings("401816895", numeric.id);
+    // The API twin keeps the numeric id (JSON keeps ids, no slug twin).
+    const api = parse("/api/v1/mlb/401816895").game;
+    try std.testing.expectEqualStrings("401816895", api.id);
+    // The human slug forms route to their alias resolvers, never the team
+    // view and never the numeric game route.
+    try std.testing.expect(parse("/mlb/2026-09-11/phi-nym") == .date_alias);
+    try std.testing.expect(parse("/mlb/2026-09-11/event-3") == .date_event);
+    try std.testing.expect(parse("/mlb/2026-09-11/phi-nym") != .game);
+    // Aliases are human-only: the /api/v1/ spelling has no twin.
+    try std.testing.expect(parse("/api/v1/mlb/2026-09-11/phi-nym") == .not_found);
 }
