@@ -12,7 +12,8 @@ Without --write, print marks for inspection. With --write, merge converted
 teams into packages/core/src/art/<league>.art and refresh art-index.zig.
 Each bundle stores sorted teams as NUL-terminated UTF-8 fields: abbreviation,
 then mono and color for each size (xs, sm, md). Empty color means mono only.
-Only this tool reads those fields. Zig embeds the bundles as byte slices.
+If all six fields match an earlier team, store @league/ABBR instead. Only this
+tool resolves these references. Zig uses the same byte slices for both teams.
 
 Conversion requires Pillow. ESPN is unofficial. Respect rate limits.
 """
@@ -21,6 +22,7 @@ import argparse
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,20 +78,57 @@ class Mark:
     color: str
 
 
-Bundle = dict[str, dict[str, Mark]]  # abbreviation -> size -> mark
+Marks = tuple[Mark, ...]  # in SIZES order
+Bundle = dict[str, Marks]  # abbreviation -> marks
 
 
-def read_bundle(path: Path) -> Bundle:
-    fields = path.read_bytes().decode().split("\0")
-    if fields.pop() or not fields or len(fields) % (1 + 2 * len(SIZES)):
-        raise SystemExit(f"{path}: empty or truncated bundle")
-    teams: Bundle = {}
-    it = iter(fields)
-    for abbrev in it:
-        if abbrev in teams:
-            raise SystemExit(f"{path}: duplicate team {abbrev}")
-        teams[abbrev] = {size: Mark(next(it), next(it)) for size, _ in SIZES}
-    return teams
+def read_bundles() -> dict[str, Bundle]:
+    bundles: dict[str, Bundle] = {}
+    originals: dict[str, Marks] = {}
+    for path in sorted(ART_DIR.glob("*.art"), key=lambda path: path.stem):
+        fields = path.read_bytes().decode().split("\0")
+        if fields.pop() or not fields:
+            raise SystemExit(f"{path}: empty or truncated bundle")
+        teams: Bundle = {}
+        bundles[path.stem] = teams
+        i = 0
+        while i < len(fields):
+            abbrev = fields[i]
+            i += 1
+            if abbrev in teams:
+                raise SystemExit(f"{path}: duplicate team {abbrev}")
+            if i == len(fields):
+                raise SystemExit(f"{path}: truncated team {abbrev}")
+            if fields[i].startswith("@"):
+                target = fields[i][1:]
+                marks = originals.get(target)
+                if marks is None:
+                    raise SystemExit(f"{path}: {abbrev} does not refer to an earlier original: {target!r}")
+                i += 1
+            else:
+                end = i + 2 * len(SIZES)
+                if end > len(fields):
+                    raise SystemExit(f"{path}: truncated team {abbrev}")
+                marks = tuple(Mark(fields[j], fields[j + 1]) for j in range(i, end, 2))
+                originals[f"{path.stem}/{abbrev}"] = marks
+                i = end
+            # Keep the immutable marks, not a reference to the other team's slot.
+            teams[abbrev] = marks
+    return bundles
+
+
+def pack_marks(data: bytearray, var: str, team: str, marks: Marks) -> str:
+    mono = []
+    color = []
+    for (size, _), mark in zip(SIZES, marks, strict=True):
+        art_convert.check_mark(f"{team}.{size}", mark.mono, mark.color)
+        for text, arms in ((mark.mono, mono), (mark.color, color)):
+            start = len(data)
+            data.extend(text.encode())
+            value = f"data_{var}[{start}..{len(data)}]" if text else "null"
+            arms.append(f".{size} = {value}")
+            data.append(0)
+    return f'Entry{{ {", ".join(mono)}, .color = Color{{ {", ".join(color)} }} }}'
 
 
 def generate(bundles: dict[str, Bundle], *, check: bool) -> None:
@@ -99,6 +138,8 @@ def generate(bundles: dict[str, Bundle], *, check: bool) -> None:
     outputs: dict[Path, bytes] = {}
     chunks = [INDEX_HEADER]
     tables = []
+    counts = Counter(marks for teams in bundles.values() for marks in teams.values())
+    originals: dict[Marks, str] = {}
     for league, teams in sorted(bundles.items()):
         if not re.fullmatch(r"[a-z0-9_-]+", league):
             raise SystemExit(f"invalid league name: {league!r}")
@@ -106,26 +147,26 @@ def generate(bundles: dict[str, Bundle], *, check: bool) -> None:
         var = league.replace("-", "_")
         tables.append((league, var))
         chunks.append(f'const data_{var} = @embedFile("art/{path.name}");\n')
-        chunks.append(f"const teams_{var} = std.StaticStringMap(Entry).initComptime(.{{\n")
+        entries = []
         data = bytearray()
-        for abbrev, sizes in sorted(teams.items()):
-            if not re.fullmatch(r'[A-Z0-9&_.-]{1,16}', abbrev):
+        for abbrev, marks in sorted(teams.items()):
+            if not re.fullmatch(r"[A-Z0-9&_.-]{1,16}", abbrev):
                 raise SystemExit(f"{league}: invalid abbreviation {abbrev!r}")
             data.extend(abbrev.encode() + b"\0")
-            mono = []
-            color = []
-            for size, _ in SIZES:
-                mark = sizes[size]
-                art_convert.check_mark(f"{league}/{abbrev}.{size}", mark.mono, mark.color)
-                for text, arms in ((mark.mono, mono), (mark.color, color)):
-                    start = len(data)
-                    data.extend(text.encode())
-                    value = f"data_{var}[{start}..{len(data)}]" if text else "null"
-                    arms.append(f".{size} = {value}")
-                    data.append(0)
-            chunks.append(
-                f'    .{{ "{abbrev}", Entry{{ {", ".join(mono)}, .color = Color{{ {", ".join(color)} }} }} }},\n'
-            )
+            target = originals.get(marks)
+            if target is not None:
+                data.extend(f"@{target}\0".encode())
+                entry = f'@"{target}"'
+            else:
+                team = f"{league}/{abbrev}"
+                entry = pack_marks(data, var, team, marks)
+                if counts[marks] > 1:
+                    originals[marks] = team
+                    chunks.append(f'const @"{team}" = {entry};\n')
+                    entry = f'@"{team}"'
+            entries.append(f'    .{{ "{abbrev}", {entry} }},\n')
+        chunks.append(f"const teams_{var} = std.StaticStringMap(Entry).initComptime(.{{\n")
+        chunks.extend(entries)
         chunks.append("});\n\n")
         outputs[path] = bytes(data)
 
@@ -159,9 +200,7 @@ def main() -> None:
     ap.add_argument("--check", action="store_true", help="validate checked-in files, no network")
     args = ap.parse_args()
 
-    bundles = {}
-    if args.check or args.write:
-        bundles = {path.stem: read_bundle(path) for path in ART_DIR.glob("*.art")}
+    bundles = read_bundles() if args.check or args.write else {}
     if args.check:
         generate(bundles, check=True)
         print("art data and index valid", file=sys.stderr)
@@ -212,10 +251,10 @@ def main() -> None:
                     print(f"--- {league}/{team.abbreviation} xs (color) ---", file=sys.stderr)
                     print("\n".join(color["xs"]))
                 continue
-            bundles.setdefault(league.lower(), {})[team.abbreviation.upper()] = {
-                size: Mark("\n".join(art[size]) + "\n", "\n".join(color[size]) + "\n" if size in color else "")
+            bundles.setdefault(league.lower(), {})[team.abbreviation.upper()] = tuple(
+                Mark("\n".join(art[size]) + "\n", "\n".join(color[size]) + "\n" if size in color else "")
                 for size, _ in SIZES
-            }
+            )
 
     if args.write:
         generate(bundles, check=False)
