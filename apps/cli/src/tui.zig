@@ -1044,10 +1044,30 @@ pub fn footerLineCount(ctx: ViewContext) usize {
 /// Slug cell matching the server home list (`homeDay` pads slugs to 13).
 pub const league_slug_w: usize = 13;
 
-/// Compose a viewport-fitted frame: top (banner + heading) and footer
-/// (commands) are never sacrificed — the footer ALWAYS owns the bottom
-/// terminal rows, even on tiny terminals. The body is clipped from the
-/// end and padded with blanks so the frame is exactly `term_rows` lines.
+/// A game can occupy many physical rows. The item scroll position alone
+/// doesn't guarantee that the selection survives clipping. Leave room for
+/// both scores below its status, preferably starting on a card boundary.
+fn bodyStart(lines: []const []const u8, height: usize) usize {
+    if (height == 0 or lines.len <= height) return 0;
+    for (lines, 0..) |line, i| {
+        const text = if (std.mem.startsWith(u8, line, "\x1b["))
+            line[(std.mem.indexOfScalar(u8, line, 'm') orelse continue) + 1 ..]
+        else
+            line;
+        if (!std.mem.startsWith(u8, text, "> ")) continue;
+        const last = @min(i, lines.len - height);
+        const start = @min(last, i -| (height -| 3));
+        if (start == 0) return 0;
+        for (start..last + 1) |j| {
+            if (std.mem.startsWith(u8, lines[j - 1], "─")) return j;
+        }
+        return start;
+    }
+    return 0;
+}
+
+/// Compose a viewport-fitted frame: the footer owns the bottom terminal
+/// rows, and the visible body is padded to exactly `term_rows` lines.
 /// Absurd heights (top + footer overfull) drop banner lines first; the
 /// key line is the LAST footer line, so it survives down to 1 row.
 pub fn layoutFrame(
@@ -1080,7 +1100,8 @@ pub fn layoutFrame(
         try out.writer.writeAll(line);
         try out.writer.writeByte('\n');
     }
-    for (body_lines.items[0..bkeep]) |line| {
+    const start = bodyStart(body_lines.items, bkeep);
+    for (body_lines.items[start..][0..bkeep]) |line| {
         try out.writer.writeAll(line);
         try out.writer.writeByte('\n');
     }
@@ -2045,7 +2066,7 @@ const Tui = struct {
         var foot: std.Io.Writer.Allocating = .init(self.gpa);
         defer foot.deinit();
 
-        try renderBanner(&top.writer);
+        if (term_rows >= 18) try renderBanner(&top.writer);
 
         const visible = visibleRows(bodyRows(term_rows));
         // Width control: the board clamps to the terminal and short
@@ -2154,7 +2175,7 @@ const Tui = struct {
         defer body.deinit();
         var foot: std.Io.Writer.Allocating = .init(self.gpa);
         defer foot.deinit();
-        try renderBanner(&top.writer);
+        if (term_rows >= 18) try renderBanner(&top.writer);
         try renderLoadingBody(&body.writer, loadingLabel(view));
         try renderFooter(&foot.writer, .{
             .age_text = "loading…",
@@ -3399,6 +3420,15 @@ test "board cache memos cards until the view resets" {
     try std.testing.expect(cache.get("r:1:1:52") == null);
 }
 
+test "a selected game below the fold stays visible with both scores" {
+    const body = "GAMES\n  Final\nCLE 2\nBAL 3\n────\n\x1b[1;31m> Top 7th\x1b[0m\nPHI 1\nHOU 2\n────\n";
+    const frame = try layoutFrame(std.testing.allocator, 6, "MLB\n", body, "q quit\n");
+    defer std.testing.allocator.free(frame);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "> Top 7th") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "PHI 1\nHOU 2") != null);
+    try std.testing.expectEqualStrings("q quit", lastLine(frame));
+}
+
 test "commands stay bottom-anchored at every height, view, and error" {
     try std.testing.expectEqual(@as(usize, 2), footerLineCount(.{ .err = "boom" }));
     try std.testing.expectEqual(@as(usize, 1), footerLineCount(.{}));
@@ -4207,10 +4237,10 @@ test "game participant window follows selection" {
     tui.selected = 9;
     const frame = try tui.buildContentBytesSized(12);
     defer std.testing.allocator.free(frame);
-    // The header always names the away/home pair, so absence is proven
-    // with a scrolled-out middle row instead.
-    try std.testing.expect(std.mem.indexOf(u8, frame, "P05") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frame, "P07") == null);
+    // P01 and P02 appear in the heading. The selected participant must
+    // survive physical clipping, not just the logical scroll window.
+    try std.testing.expect(std.mem.indexOf(u8, frame, "P03") == null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "> P10") != null);
 }
 
 test "goBack at the root leaves the view alone" {
