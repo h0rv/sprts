@@ -26,7 +26,7 @@ pre>h1{font-size:clamp(14px,3.8cqw,16px);letter-spacing:normal;font-weight:bold}
 pre>h1 .dim{color:inherit}
 /* Fit the default 52 terminal columns to the content box. Leave ordinary
    prose, the home grid and artwork at their natural letter spacing. */
-pre:has(.rule,.box-score){font-size:clamp(11px,3.45cqw,16px);letter-spacing:min(0px,calc(100cqw / 52.5 - 1ch));line-height:1.65}
+pre:has(.rule,.box-score,.game-sides,.game-row){font-size:clamp(11px,3.45cqw,16px);letter-spacing:min(0px,calc(100cqw / 52.5 - 1ch));line-height:1.65}
 .rule{display:inline-block;vertical-align:middle;white-space:nowrap;overflow:hidden;width:100%;height:1px;background:var(--line);color:transparent}
 pre:not(:has(.daily)) a{color:var(--link);font-weight:normal}
 pre:not(:has(.daily)) .live a{color:inherit}
@@ -37,10 +37,16 @@ pre .terminal-path{display:none}
 .help-copy{white-space:pre-line;letter-spacing:normal}
 .box-score{white-space:pre;display:block;overflow:auto}
 .fresh{margin-top:12px}
+.live-controls{display:flex;align-items:baseline;gap:1em;margin-top:10px;color:var(--muted);font:13px/1.5 "Sprts Mono",monospace}
+.live-controls button{font:inherit;color:var(--link);background:transparent;border:0;padding:4px 0;cursor:pointer}
+.live-controls button:is(:hover,[aria-pressed="true"]){text-decoration:underline;text-underline-offset:.2em}
+.live-controls button:focus-visible{outline:2px solid var(--link)}
+.game-row[hidden],.game-row[hidden]+.rule{display:none}
 nav,.fresh,.command{font:13px/1.5 "Sprts Mono",ui-monospace,monospace;color:var(--muted)}
 nav{display:flex;flex-wrap:wrap;column-gap:16px;margin-top:18px;border-top:1px solid var(--line)}
 nav a{padding:12px 0;text-decoration:none;color:inherit}
 nav:has(>a:nth-child(5)){font-size:clamp(11px,3.45cqw,13px);column-gap:2.4cqw}
+nav:has(>a:nth-child(7)){column-gap:1.8cqw;font-size:clamp(10px,3.15cqw,13px)}
 nav a:hover{color:var(--link);text-decoration:underline}
 nav .theme-toggle{margin-left:auto;margin-right:0}
 .command{display:block;margin-top:24px;overflow-wrap:anywhere}
@@ -51,7 +57,14 @@ nav .theme-toggle{margin-left:auto;margin-right:0}
 .section::after{content:"";height:1px;flex:1;background:var(--line)}
 .section .live::before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin:0 7px 2px 0}
 .scoreline{display:flex;align-items:baseline;justify-content:space-between;gap:0 1ch;flex-wrap:wrap;line-height:1.5;padding:5px 0}
-.scoreline:hover,.scoreline:focus-within,.league-link:hover{background:var(--hover)}
+/* Extend the primary link over the row, keeping team links above it. */
+.game-row,.schedule-row{display:flow-root}
+.link-row{display:inline-block;width:100%;vertical-align:top}
+:is(.section,.schedule-row) .link-row{display:contents}
+:is(.scoreline,.league-link,.section:has(a),.game-row,.schedule-row,.link-row){position:relative;isolation:isolate}
+:is(.scoreline,.league-link,.section:has(a),.game-row,.schedule-row,.link-row):is(:hover,:focus-within){background:var(--hover)}
+:is(.scoreline,.league-link,.link-row)>a::after,.game-row :is(a[id^="game-"],.game-target)::after{content:"";position:absolute;inset:0;z-index:1}
+.matchup a,.game-row a:not([id^="game-"],.game-target){position:relative;z-index:2}
 .scoreline>a{color:var(--muted);margin:-5px 0 -5px auto;padding:5px 0;font-size:.94em;font-weight:normal;text-align:right;min-width:10ch}
 .matchup{white-space:pre-wrap}
 .matchup a{display:inline-block;min-width:4ch;color:var(--ink);font-weight:bold}

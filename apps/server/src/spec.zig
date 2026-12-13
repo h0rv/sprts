@@ -161,15 +161,12 @@ pub const ApiSpec = z.Spec(.{
     // Team-list tab: the picker behind schedule browsing. One ESPN teams
     // fetch per league (provider order, id/abbrev/name rows); no record —
     // the teams payload carries none and per-team records would cost one
-    // schedule fetch per team. JSON-only by design: the picker is a
-    // JSON-client affordance with no text table, so both the human path
-    // and the /api/v1/ twin serve the same JSON body. Unknown slugs 404;
-    // upstream failure is 502.
+    // schedule fetch per team. Unknown slugs 404; upstream failure is 502.
     z.endpoint(.GET, "/api/v1/{league}/teams", .{
         .operation_id = "listTeams",
         .summary = "Team list for one league",
         .description = "Every member team's id, abbrev, and name in provider order. " ++
-            "JSON-only: the human path serves the same JSON body (no text table exists for a picker).",
+            "Use /{league}/teams for the text or HTML directory.",
         .path = ScoreboardPath,
         .responses = .{
             z.case(.ok, core.schedule.TeamList),
@@ -179,12 +176,22 @@ pub const ApiSpec = z.Spec(.{
     }),
 });
 
-pub fn openApiJson(allocator: std.mem.Allocator) ![]u8 {
-    return z.openApiJson(ApiSpec, allocator, .{
+// Emit this static document at comptime so the quota also applies inside
+// zchema's schema reflection. A quota on a runtime wrapper cannot reach it.
+const openapi_document = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var buffer: [128 * 1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    z.writeOpenApi(ApiSpec, &writer, .{
         .title = "sprts API",
         .version = "1.0.0",
         .description = "Provider-neutral sports scores and schedules.",
-    });
+    }) catch @compileError("OpenAPI document exceeds its buffer");
+    break :blk buffer[0..writer.end].*;
+};
+
+pub fn openApiJson(allocator: std.mem.Allocator) ![]u8 {
+    return allocator.dupe(u8, &openapi_document);
 }
 
 /// API reference page (Scalar UI via zchema's docs module, spec served
@@ -218,7 +225,7 @@ pub fn llmsTxt(allocator: std.mem.Allocator) ![]u8 {
             "  GET /api/v1/league/id - One game with linescore, full play-by-play (plays with period/clock), pitch-sequence lines, probable-starter stat lines, HR column in lineups, injuries, and win probability. id digits only (legacy numeric address, still resolves). Game and detail JSON carry the additive slug day-unique human id next to id. network names the TV broadcaster when ESPN supplies one. (getGame)\n" ++
             "  GET /api/v1/league/abbr - One team: last result, live game, upcoming schedule. params: date=YYYY-MM-DD heads the page with that day (prev/next flip days). (getTeam)\n" ++
             "  GET /api/v1/league/standings - Current standings table for one league, with streak and games-behind when supplied. (getStandings)\n" ++
-            "  GET /api/v1/league/teams - Team list: id, abbrev, name per team. JSON-only, same body on the human path. (listTeams)\n" ++
+            "  GET /api/v1/league/teams - Team list: id, abbrev, name per team. Text or HTML at /{league}/teams. (listTeams)\n" ++
             "\n" ++
             "NETWORK\n" ++
             "  Scoreboard games and game detail carry network when ESPN lists broadcasts (first broadcasts[].names entry, geo-feed fallback); null/absent otherwise. Ticket vendors (Fandango etc.) and blanks never count as networks.\n" ++

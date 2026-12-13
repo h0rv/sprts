@@ -55,6 +55,10 @@ pub const stale_ttl_s: i64 = core.cache.stale_ttl_s;
 pub const client_cache_control = "public, max-age=30, stale-if-error=300";
 pub const vary_value = "accept";
 
+/// The NFL season and exact week routes bypass both server caches. Their
+/// rendered responses must not enter a date/default-week cache downstream.
+pub const nfl_schedule_cache_control = "no-store";
+
 /// Retention headers stored on fresh/stale edge entries so old time buckets
 /// can be reaped by the edge.
 pub const fresh_cache_control = "public, max-age=30";
@@ -97,9 +101,8 @@ pub fn boardKey(arena: std.mem.Allocator, slug: []const u8, day: []const u8, tag
     return std.fmt.allocPrint(arena, "sprts/v1/board/{s}/{s}/{s}", .{ slug, day, tag });
 }
 
-/// Detail namespace: `sprts/v1/detail/<slug>/<id>/<format>`. Same scheme as
-/// the board: non-format render flags (`?color`/`?width`/`?height`) stay out
-/// of the key and are applied after the fetch.
+/// Detail namespace: `sprts/v1/detail/<slug>/<id>[/scoring]/<variant>`.
+/// Keep rendered variants separate, including scoring-only play feeds.
 pub fn detailKey(arena: std.mem.Allocator, slug: []const u8, id: []const u8, tag: []const u8) ![]u8 {
     return std.fmt.allocPrint(arena, "sprts/v1/detail/{s}/{s}/{s}", .{ slug, id, tag });
 }
@@ -302,7 +305,7 @@ test "detail fresh and stale buckets bound entry age" {
 //
 // - teams-list: the abbreviation→id resolution. Changes only when ESPN adds
 //   or renames teams, so it sits in a LONG 24h namespace
-//   (`sprts/v1/teams/<slug>` + 24h buckets). Never shorter than the board
+//   (`sprts/v1/teams/<slug>/<format>` + 24h buckets). Never shorter than the board
 //   TTLs; resolution churn is nil compared to scores.
 // - schedule: a full season of one team (~60s fresh + 600s stale buckets).
 //   Fresher than the teams list because game states move, but a longer
@@ -329,9 +332,9 @@ pub fn canonicalAbbr(arena: std.mem.Allocator, abbr: []const u8) ![]u8 {
     return core.cache.canonicalAbbr(arena, abbr);
 }
 
-/// Teams-list namespace: `sprts/v1/teams/<slug>`.
-pub fn teamsKey(arena: std.mem.Allocator, slug: []const u8) ![]u8 {
-    return std.fmt.allocPrint(arena, "sprts/v1/teams/{s}", .{slug});
+/// Teams-list namespace: `sprts/v1/teams/<slug>/<format>`.
+pub fn teamsKey(arena: std.mem.Allocator, slug: []const u8, format: []const u8) ![]u8 {
+    return std.fmt.allocPrint(arena, "sprts/v1/teams/{s}/{s}", .{ slug, format });
 }
 
 /// Teams-list fresh key: 24h bucket; a hit proves age < 24h.
@@ -410,9 +413,9 @@ test "team keys canonicalize slug and abbrev" {
     defer arena.free(other);
     try std.testing.expect(!std.mem.eql(u8, key, other));
 
-    const teams = try teamsKey(arena, slug);
+    const teams = try teamsKey(arena, slug, "html");
     defer arena.free(teams);
-    try std.testing.expectEqualStrings("sprts/v1/teams/mlb", teams);
+    try std.testing.expectEqualStrings("sprts/v1/teams/mlb/html", teams);
 
     const sched = try scheduleKey(arena, slug, abbr, "2026");
     defer arena.free(sched);
@@ -421,7 +424,7 @@ test "team keys canonicalize slug and abbrev" {
 
 test "team buckets bound entry age" {
     const arena = std.testing.allocator;
-    const teams = try teamsKey(arena, "mlb");
+    const teams = try teamsKey(arena, "mlb", "json");
     defer arena.free(teams);
     const teams_a = try teamsFreshKey(arena, teams, 0);
     defer arena.free(teams_a);

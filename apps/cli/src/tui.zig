@@ -15,6 +15,7 @@
 const std = @import("std");
 const os = @import("builtin").target.os.tag;
 const mouse = @import("mouse.zig");
+const changes = @import("changes.zig");
 const core = @import("sprts_core");
 const sprts_client = @import("sprts_client");
 const gen = sprts_client.gen;
@@ -41,6 +42,8 @@ pub const Key = enum {
     enter,
     back,
     refresh,
+    changes,
+    game_panel,
     standings,
     auto,
     help,
@@ -66,6 +69,8 @@ pub fn decodeByte(b: u8) Key {
         'b' => .back,
         27 => .back,
         'r' => .refresh,
+        'c' => .changes,
+        'v' => .game_panel,
         's' => .standings,
         'a' => .auto,
         '?' => .help,
@@ -817,6 +822,7 @@ pub const BoardOptions = struct {
     cols: usize = board_cols,
     /// False on short viewports: skip mark cards so more games fit.
     marks: bool = true,
+    heading: bool = true,
 };
 
 /// Scoreboard blocks in the server's section rhythm (`textWithZoneArt` in
@@ -840,8 +846,10 @@ pub fn renderBoardRows(
     opts: BoardOptions,
     paint: ?*BoardPaint,
 ) !void {
-    try colorize(w, "2", "GAMES", opts.color);
-    try w.writeByte('\n');
+    if (opts.heading) {
+        try colorize(w, "2", "GAMES", opts.color);
+        try w.writeByte('\n');
+    }
     if (games.len == 0) {
         try w.writeAll("No games scheduled.\n");
         return;
@@ -1005,7 +1013,12 @@ pub fn renderFooter(w: *std.Io.Writer, ctx: ViewContext) !void {
         .game, .team, .standings => "b back",
         .leagues => "",
     };
-    const hints = [_][]const u8{ "? help", context, "enter open", "j/k move", "/ filter", "r refresh", "a auto", "s standings" };
+    const panel_hint = switch (ctx.view) {
+        .board => "c changes",
+        .game => "v stats",
+        else => "",
+    };
+    const hints = [_][]const u8{ "? help", context, "enter open", "j/k move", panel_hint, "/ filter", "r refresh", "a auto", "s standings" };
     for (hints, 0..) |hint, i| {
         if (i > 0 and ctx.term_cols < narrow_term_cols) break;
         if (hint.len == 0 or hint.len + 2 > left) continue;
@@ -1030,8 +1043,9 @@ const compact_help =
     \\a        Auto-refresh
     \\?        This help
     \\q        Quit
+    \\c        Changed games
+    \\v        Stats / chart
     \\Live: SSE if auto is on.
-    \\o is unbound.
     \\Press ? or b to close.
     \\
 ;
@@ -1051,7 +1065,9 @@ pub fn renderHelp(w: *std.Io.Writer) !void {
         \\stream while auto is on; standings re-poll every minute and
         \\settled boards back off to the same cadence. Leagues and team
         \\schedules never auto-refresh (press r). h/l steps days on the
-        \\board only. `o` stays unbound (reserved).
+        \\board only. c toggles scores or statuses changed since last refresh.
+        \\In a game, v cycles through the available stats and lead chart.
+        \\`o` stays unbound (reserved).
         \\
         \\Press ? or b to close.
         \\
@@ -1596,7 +1612,10 @@ const Tui = struct {
     hits: mouse.Rows = .{},
     leagues: ?sprts_client.LeagueList = null,
     board: ?sprts_client.Scoreboard = null,
+    changed_games: ?[]const gen.ScoreboardGamesItem = null,
+    only_changes: bool = false,
     game: ?sprts_client.DetailGame = null,
+    game_panel: enum { summary, stats, lead } = .summary,
     team: ?sprts_client.ScheduleTeamView = null,
     standings: ?sprts_client.LeagueStandings = null,
 
@@ -1645,6 +1664,7 @@ const Tui = struct {
         self.view_arena = std.heap.ArenaAllocator.init(self.gpa);
         self.leagues = null;
         self.board = null;
+        self.changed_games = null;
         self.game = null;
         self.team = null;
         self.standings = null;
@@ -1701,17 +1721,23 @@ const Tui = struct {
     fn reloadBoard(self: *Tui) !void {
         const frame = self.nav.current;
         self.cost.fetches += 1;
-        self.resetView();
-        self.board = loadBoard(self.viewAlloc(), self.transport, self.base_url, frame.league, frame.date) catch |err| {
+        // Keep the last successful board on an outage. Compare while
+        // both snapshots are alive, then drop the old arena.
+        var next = std.heap.ArenaAllocator.init(self.gpa);
+        defer next.deinit();
+        const board = loadBoard(next.allocator(), self.transport, self.base_url, frame.league, frame.date) catch |err| {
             try self.setError("scoreboard failed: {t}", .{err});
             return;
         };
-        // Server-canonical date keeps h/l stepping exact.
-        if (self.board) |board| {
-            const day = try self.gpa.dupe(u8, board.date);
-            if (self.nav.current.date) |old| self.gpa.free(old);
-            self.nav.current.date = day;
-        }
+        const changed = try changes.since(next.allocator(), self.board, board);
+        const day = try self.gpa.dupe(u8, board.date);
+        if (self.nav.current.date) |old| self.gpa.free(old);
+        self.nav.current.date = day;
+        self.cache.clear();
+        std.mem.swap(std.heap.ArenaAllocator, &next, &self.view_arena);
+        self.board = board;
+        self.changed_games = changed;
+        self.clampSelection();
         self.clearError();
         self.markUpdated();
     }
@@ -1755,6 +1781,7 @@ const Tui = struct {
             return;
         };
         self.resetView();
+        self.game_panel = .summary;
         try self.setFilter("");
         self.resetSse();
         try self.loadCurrent();
@@ -1767,6 +1794,7 @@ const Tui = struct {
         }
         if (!self.nav.back()) return;
         self.resetView();
+        self.game_panel = .summary;
         try self.setFilter("");
         self.resetSse();
         try self.loadCurrent();
@@ -1801,6 +1829,32 @@ const Tui = struct {
         self.selected = clampSelected(self.selected, self.rowCount());
     }
 
+    fn boardGames(self: *Tui) []const gen.ScoreboardGamesItem {
+        if (self.only_changes) return self.changed_games orelse &.{};
+        return if (self.board) |board| board.games else &.{};
+    }
+
+    fn toggleChanges(self: *Tui) void {
+        if (self.nav.current.view != .board or self.show_help) return;
+        self.only_changes = !self.only_changes;
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    fn cycleGamePanel(self: *Tui) void {
+        if (self.nav.current.view != .game or self.show_help) return;
+        const game = self.game orelse return;
+        const basketball = if (core.leagues.find(game.league)) |league| std.mem.eql(u8, league.sport, "Basketball") else false;
+        const chart = basketball and game.scoring_plays.len >= 2;
+        self.game_panel = switch (self.game_panel) {
+            .summary => if (game.team_stats.len > 0) .stats else if (chart) .lead else .summary,
+            .stats => if (chart) .lead else .summary,
+            .lead => .summary,
+        };
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
     fn rowCount(self: *Tui) usize {
         const frame = self.nav.current;
         var n: usize = 0;
@@ -1812,13 +1866,13 @@ const Tui = struct {
                 }
             },
             .board => {
-                const board = self.board orelse return 0;
-                for (board.games) |game| {
+                for (self.boardGames()) |game| {
                     const fields = gameFilterFields(game);
                     if (matchesFilter(self.filter, &fields)) n += 1;
                 }
             },
             .game => {
+                if (self.game_panel != .summary) return 0;
                 const game = self.game orelse return 0;
                 for (game.participants) |p| {
                     if (matchesFilter(self.filter, &.{ p.abbreviation, p.name })) n += 1;
@@ -1851,9 +1905,8 @@ const Tui = struct {
     }
 
     fn selectedGame(self: *Tui) ?gen.ScoreboardGamesItem {
-        const board = self.board orelse return null;
         var n: usize = 0;
-        for (board.games) |game| {
+        for (self.boardGames()) |game| {
             const fields = gameFilterFields(game);
             if (!matchesFilter(self.filter, &fields)) continue;
             if (n == self.selected) return game;
@@ -1874,6 +1927,7 @@ const Tui = struct {
     }
 
     fn selectedParticipant(self: *Tui) ?gen.DetailGameParticipantsItem {
+        if (self.game_panel != .summary) return null;
         const game = self.game orelse return null;
         var n: usize = 0;
         for (game.participants) |p| {
@@ -1971,8 +2025,10 @@ const Tui = struct {
             return;
         };
         defer self.gpa.free(shifted);
+        const next_day = try self.gpa.dupe(u8, shifted);
         self.gpa.free(self.nav.current.date.?);
-        self.nav.current.date = try self.gpa.dupe(u8, shifted);
+        self.nav.current.date = next_day;
+        self.resetView();
         self.resetSse();
         try self.reloadBoard();
     }
@@ -2371,8 +2427,16 @@ const Tui = struct {
             try w.writeAll("\nNo games loaded. Press r to retry.\n");
             return;
         };
+        const games = self.boardGames();
+        if (self.only_changes) {
+            try colorize(w, "2", "CHANGES SINCE LAST REFRESH (c for all)", self.color);
+            try w.writeByte('\n');
+            if (games.len == 0) {
+                return w.writeAll(if (self.changed_games == null) "Waiting for the next refresh. Press r to refresh now.\n" else "No scores or statuses changed.\n");
+            }
+        }
         var paint = BoardPaint{ .cache = &self.cache, .cost = &self.cost, .hits = &self.hits };
-        try renderBoardRows(w, self.gpa, board.league, board.games, self.filter, self.selected, scroll, visible, .{ .color = self.color, .cols = cols, .marks = show_marks }, &paint);
+        try renderBoardRows(w, self.gpa, board.league, games, self.filter, self.selected, scroll, visible, .{ .color = self.color, .cols = cols, .marks = show_marks and !self.only_changes, .heading = !self.only_changes }, &paint);
     }
 
     fn renderGame(self: *Tui, w: *std.Io.Writer, scroll: usize, visible: usize, cols: usize) !void {
@@ -2394,6 +2458,29 @@ const Tui = struct {
             }
         } else {
             try w.print("{s}  {s}\n", .{ game.id, game.status });
+        }
+        if (std.mem.eql(u8, game.state, "in")) {
+            if (game.football_situation) |maybe_situation| if (maybe_situation) |raw| {
+                try self.renderFootball(w, raw, game.participants, cols);
+            };
+        }
+        if (self.game_panel != .summary) {
+            try w.writeByte('\n');
+            const panel = switch (self.game_panel) {
+                .summary => unreachable,
+                .stats => try core.game_panels.teamStatsSection(self.gpa, game, cols),
+                .lead => try core.game_panels.basketballLeadSection(self.gpa, game, cols),
+            };
+            if (panel) |section| {
+                defer section.deinit(self.gpa);
+                if (section.heading) |heading| {
+                    try colorize(w, "2", heading, self.color);
+                    try w.writeByte('\n');
+                }
+                for (section.rows) |line| try w.print("{s}\n", .{line});
+            } else try w.writeAll("Lead chart unavailable for this play feed.\n");
+            try w.writeAll("\nv  Next view\n");
+            return;
         }
         if (game.venue) |venue| try w.print("venue: {s}\n", .{venue});
         if (game.series) |series| try w.print("series: {s}\n", .{series});
@@ -2441,6 +2528,32 @@ const Tui = struct {
                 try writeSanitized(w, play.text);
                 try w.writeByte('\n');
             }
+        }
+    }
+
+    fn renderFootball(self: *Tui, w: *std.Io.Writer, raw: std.json.Value, participants: []const gen.DetailGameParticipantsItem, cols: usize) !void {
+        // Older servers omit this field. openapi2zig represents optional
+        // objects as JSON values, so parse it once into the shared type.
+        const parsed = std.json.parseFromValue(core.detail.FootballSituation, self.gpa, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer parsed.deinit();
+        if (try core.detail.formatFootballSituation(self.gpa, parsed.value)) |chip| {
+            defer self.gpa.free(chip);
+            try writeViewportLine(w, chip, cols);
+        }
+        if (participants.len != 2) return;
+        var away: []const u8 = "";
+        var home: []const u8 = "";
+        for (participants) |p| {
+            const side = p.home_away orelse continue;
+            if (std.mem.eql(u8, side, "away")) away = p.abbreviation;
+            if (std.mem.eql(u8, side, "home")) home = p.abbreviation;
+        }
+        if (try core.detail.formatFootballField(self.gpa, parsed.value, away, home)) |field| {
+            defer self.gpa.free(field);
+            if (field.len <= cols) try w.print("{s}\n", .{field});
         }
     }
 
@@ -2602,6 +2715,8 @@ pub fn run(
             .enter => try tui.openSelected(),
             .back => try tui.goBack(),
             .refresh => try tui.manualRefresh(),
+            .changes => tui.toggleChanges(),
+            .game_panel => tui.cycleGamePanel(),
             .standings => try tui.openStandings(),
             .auto => tui.auto_refresh = !tui.auto_refresh,
             .help => tui.show_help = !tui.show_help,
@@ -4453,6 +4568,73 @@ test "team and leagues loads surface BadStatus" {
     try std.testing.expect(ltui.leagues == null);
     try std.testing.expect(ltui.last_error != null);
     try std.testing.expect(std.mem.indexOf(u8, ltui.last_error.?, "leagues failed: BadStatus") != null);
+}
+
+test "live football uses the shared field strip in the terminal" {
+    const alloc = std.testing.allocator;
+    const body = try std.mem.replaceOwned(u8, alloc, canned_game, "\"situation\":null", "\"situation\":null,\"football_situation\":{\"possession\":\"AWY\",\"down_distance\":\"4th & 2\",\"ball_on\":\"HME 26\"}");
+    defer alloc.free(body);
+    var fake = FakeTransportState{ .body = body };
+    var tui = try Tui.init(alloc, flowIo(), fake.asTransport(), "https://example.test", .{ .view = .game, .league = "nfl", .target = "1", .date = null });
+    defer tui.deinit();
+    try tui.loadCurrent();
+    const frame = try tui.buildContentBytesSizedCols(24, 80);
+    defer alloc.free(frame);
+    try std.testing.expect(std.mem.find(u8, frame, "AWY ball | 4th & 2 at HME 26") != null);
+    try std.testing.expect(std.mem.find(u8, frame, "AWY [|----:----|----o----|] HME") != null);
+}
+
+test "game panels use shared tables and lead charts in the terminal" {
+    const alloc = std.testing.allocator;
+    var fake = FakeTransportState{ .body = canned_game };
+    var tui = try Tui.init(alloc, flowIo(), fake.asTransport(), "https://example.test", .{ .view = .game, .league = "nba", .target = "1", .date = null });
+    defer tui.deinit();
+    try tui.loadCurrent();
+    tui.game.?.league = "nba";
+    tui.game.?.team_stats = &.{ "AWY Assists 4", "HME Assists 2" };
+    tui.game.?.scoring_plays = &.{
+        .{ .period = "Q1", .away_score = "2", .home_score = "0", .text = "Basket" },
+        .{ .period = "Q1", .away_score = "2", .home_score = "3", .text = "Three" },
+    };
+    tui.cycleGamePanel();
+    const stats = try tui.buildContentBytesSizedCols(24, 80);
+    defer alloc.free(stats);
+    try std.testing.expect(std.mem.find(u8, stats, "Team stats") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stats, "Assists"));
+    try std.testing.expect(std.mem.find(u8, stats, "AWY Assists") == null);
+    try std.testing.expect(tui.selectedParticipant() == null);
+    tui.cycleGamePanel();
+    const chart = try tui.buildContentBytesSizedCols(24, 80);
+    defer alloc.free(chart);
+    try std.testing.expect(std.mem.find(u8, chart, "Lead chart") != null);
+    try std.testing.expect(std.mem.find(u8, chart, "AWY +2") != null);
+    tui.cycleGamePanel();
+    try std.testing.expect(tui.selectedParticipant() != null);
+}
+
+test "changes filter holds the last good board and follows the selected row" {
+    const alloc = std.testing.allocator;
+    var fake = FakeTransportState{ .body = canned_board };
+    var tui = try Tui.init(alloc, flowIo(), fake.asTransport(), "https://example.test", .{ .view = .board, .league = "mlb", .target = "", .date = null });
+    defer tui.deinit();
+    try tui.reloadBoard();
+    tui.toggleChanges();
+    try std.testing.expectEqual(@as(usize, 0), tui.rowCount());
+    try std.testing.expect(tui.changed_games == null);
+    fake.status = .bad_gateway;
+    try tui.manualRefresh();
+    try std.testing.expect(tui.last_error != null and tui.board != null and tui.changed_games == null);
+    fake.status = .ok;
+    fake.body = try std.mem.replaceOwned(u8, alloc, canned_board, "Top 7th", "Final");
+    defer alloc.free(fake.body);
+    try tui.manualRefresh();
+    try std.testing.expectEqual(@as(usize, 1), tui.rowCount());
+    try std.testing.expectEqualStrings("2", tui.selectedGame().?.id);
+    tui.toggleChanges();
+    try std.testing.expectEqual(@as(usize, 2), tui.rowCount());
+    try tui.manualRefresh();
+    tui.toggleChanges();
+    try std.testing.expectEqual(@as(usize, 0), tui.changed_games.?.len);
 }
 
 test "manual refresh drops SSE state and refetches" {

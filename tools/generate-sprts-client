@@ -78,7 +78,7 @@ for (const [name, board] of [['Scoreboard', schemas.Scoreboard], ['DigestJsonLea
     add(`${name}GamesItemParticipantsItem`, game.properties.participants.items, 'lines form hits errors probable probable_stats');
 }
 const detail = schemas.DetailGame.properties;
-add('DetailGame', schemas.DetailGame, 'slug network plays pitches injuries win_probability');
+add('DetailGame', schemas.DetailGame, 'slug network plays pitches injuries win_probability football_situation');
 add('DetailGameParticipantsItem', detail.participants.items, 'form probable_stats');
 add('DetailGameLineupsItemEntriesItem', detail.lineups.items.properties.entries.items, 'homeruns');
 add('DetailGameScoringPlaysItem', detail.scoring_plays.items, 'clock team kind');

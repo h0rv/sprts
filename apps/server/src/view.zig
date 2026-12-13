@@ -28,15 +28,11 @@ const tz = @import("tz.zig");
 /// One headed group of pre-composed rows: the heading plus every row was
 /// composed with color disabled; the caller tints/wraps/links at emit
 /// time. Free with `freeSection`.
-pub const Section = struct {
-    heading: ?[]u8,
-    rows: [][]u8,
-};
+pub const Section = core.game_panels.Section;
 
 /// Free a `Section` built by the `*Section` composers below.
 pub fn freeSection(allocator: std.mem.Allocator, section: Section) void {
-    if (section.heading) |h| allocator.free(h);
-    freeLines(allocator, section.rows);
+    section.deinit(allocator);
 }
 
 /// Free a `[][]u8` built by the composers below.
@@ -344,17 +340,114 @@ fn leaderLabel(ctx: ?*const anyopaque, allocator: std.mem.Allocator, index: usiz
     return allocator.dupe(u8, label);
 }
 
+// The API carries display strings. Only tabulate recognized football lines;
+// leave other sports and unfamiliar stat combinations intact.
+const DetailRow = struct {
+    label: []const u8,
+    fields: [4][]const u8 = .{ "", "", "", "" },
+};
+
+fn footballLeader(item: []const u8) ?DetailRow {
+    var chunks = std.mem.splitSequence(u8, item, ", ");
+    const first = chunks.next() orelse return null;
+    var start = std.mem.lastIndexOfScalar(u8, first, ' ') orelse return null;
+    if (std.mem.endsWith(u8, first, " CAR") or std.mem.endsWith(u8, first, " REC")) {
+        start = std.mem.lastIndexOfScalar(u8, first[0..start], ' ') orelse return null;
+    } else if (std.mem.findScalar(u8, first[start..], '/') == null) return null;
+    var row = DetailRow{ .label = first[0..start] };
+    row.fields[0] = first[start + 1 ..];
+    while (chunks.next()) |chunk| {
+        const column: usize = if (std.mem.endsWith(u8, chunk, " YDS"))
+            1
+        else if (std.mem.endsWith(u8, chunk, " TD"))
+            2
+        else if (std.mem.endsWith(u8, chunk, " INT"))
+            3
+        else
+            return null;
+        if (row.fields[column].len != 0) return null;
+        row.fields[column] = chunk;
+    }
+    return if (row.fields[1].len > 0) row else null;
+}
+
+fn injuryRow(item: []const u8) DetailRow {
+    const end = if (std.mem.endsWith(u8, item, ")")) std.mem.find(u8, item, " (") orelse item.len else item.len;
+    const head = item[0..end];
+    var start = std.mem.lastIndexOfScalar(u8, head, ' ') orelse return .{ .label = item };
+    for ([_][]const u8{ " Injured Reserve", " Physically Unable to Perform", " Day To Day", " Out for Season", " Out For Season", " Not Yet Reported" }) |suffix| {
+        if (std.mem.endsWith(u8, head, suffix)) start = head.len - suffix.len;
+    }
+    return .{ .label = head[0..start], .fields = .{ head[start + 1 ..], std.mem.trimStart(u8, item[end..], " "), "", "" } };
+}
+
+// Align fields from the right. A short status leaves more room for a long
+// player name, and a missing stat leaves its column blank, not shifted.
+fn detailRows(allocator: std.mem.Allocator, rows: []const DetailRow, total: usize) ![][]u8 {
+    var widths = [3]usize{ 0, 0, 0 };
+    for (rows) |row| {
+        for (row.fields[1..], &widths) |field, *width| width.* = @max(width.*, table.textCells(field));
+    }
+    var rest: usize = 0;
+    for (widths) |width| {
+        if (width > 0) rest += width + 1;
+    }
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |line| allocator.free(line);
+        out.deinit(allocator);
+    }
+    for (rows) |row| {
+        var buf: std.Io.Writer.Allocating = .init(allocator);
+        defer buf.deinit();
+        const first = table.textCells(row.fields[0]);
+        const aligned = table.textCells(row.label) + 1 + first + rest <= total;
+        // If a long name and a long status collide, drop padding rather
+        // than losing the name to the widest reason on some other row.
+        try table.writeCell(&buf.writer, row.label, if (aligned) total - rest - first - 1 else table.textCells(row.label), null, false);
+        try buf.writer.writeByte(' ');
+        try table.writeCell(&buf.writer, row.fields[0], first, null, false);
+        for (row.fields[1..], widths) |field, width| {
+            if (width == 0 or (!aligned and field.len == 0)) continue;
+            try buf.writer.writeByte(' ');
+            try table.writeCellRight(&buf.writer, field, if (aligned) width else table.textCells(field), null, false);
+        }
+        const line = try fitLine(allocator, buf.written(), total, null, false);
+        errdefer allocator.free(line);
+        try out.append(allocator, line);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn injuryLines(allocator: std.mem.Allocator, injuries: []const []const u8, total: usize) ![][]u8 {
+    const rows = try allocator.alloc(DetailRow, injuries.len);
+    defer allocator.free(rows);
+    for (injuries, rows) |item, *row| row.* = injuryRow(item);
+    return detailRows(allocator, rows, total);
+}
+
 pub fn leadersLines(
     allocator: std.mem.Allocator,
     leaders: []const []const u8,
     participants: []const detail.DetailParticipant,
     total: usize,
 ) !LeadersBlock {
+    if (leaders.len > 0 and footballLeader(leaders[0]) != null) {
+        const rows = try allocator.alloc(DetailRow, leaders.len);
+        defer allocator.free(rows);
+        for (leaders, rows) |item, *row| {
+            row.* = footballLeader(item) orelse break;
+        } else {
+            const flags = try allocator.alloc(bool, leaders.len);
+            errdefer allocator.free(flags);
+            @memset(flags, false);
+            return .{ .lines = try detailRows(allocator, rows, total), .is_header = flags };
+        }
+    }
     var teams: std.ArrayList(?[]const u8) = .empty;
     defer teams.deinit(allocator);
     var headers: std.ArrayList(bool) = .empty;
     errdefer headers.deinit(allocator);
-    var value_w: usize = 0;
     var current: ?[]const u8 = null;
     for (leaders) |item| {
         const parts = splitValue(item);
@@ -362,11 +455,29 @@ pub fn leadersLines(
         if (header) |team| current = team;
         try teams.append(allocator, current);
         try headers.append(allocator, header != null);
-        value_w = @max(value_w, table.textCells(parts.value));
     }
     const prefix = LeaderPrefixCtx{ .teams = teams.items, .headers = headers.items };
     const lines = try keyValueLines(allocator, leaders, total, LabelPrefix{ .ctx = &prefix, .map = leaderLabel });
     return .{ .lines = lines, .is_header = try headers.toOwnedSlice(allocator) };
+}
+
+test "leader columns preserve missing touchdowns and multiword injury statuses" {
+    const alloc = std.testing.allocator;
+    const block = try leadersLines(alloc, &.{
+        "Jalen Hurts 89/154, 933 YDS, 8 TD, 3 INT",
+        "Saquon Barkley 104 CAR, 478 YDS, 6 TD",
+        "Anthony Richardson Sr. 16/29, 206 YDS, 1 INT",
+    }, &.{}, 52);
+    defer freeLeadersBlock(alloc, block);
+    try std.testing.expectEqual(@as(usize, 52), table.textCells(block.lines[0]));
+    try std.testing.expect(std.mem.endsWith(u8, block.lines[0], "89/154 933 YDS 8 TD 3 INT"));
+    try std.testing.expectEqual(std.mem.find(u8, block.lines[0], " YDS"), std.mem.find(u8, block.lines[1], " YDS"));
+    try std.testing.expectEqual(std.mem.find(u8, block.lines[0], " INT"), std.mem.find(u8, block.lines[2], " INT"));
+    try std.testing.expect(std.mem.find(u8, block.lines[2], " TD") == null);
+    const injuries = try injuryLines(alloc, &.{ "IND Micheal Clemons Injured Reserve (Toe)", "PHI Riq Woolen Out (Quadriceps)", "SEA Player Out" }, 52);
+    defer freeLines(alloc, injuries);
+    try std.testing.expect(std.mem.endsWith(u8, injuries[0], "Injured Reserve        (Toe)"));
+    try std.testing.expectEqual(std.mem.find(u8, injuries[1], "Out"), std.mem.find(u8, injuries[2], "Out"));
 }
 
 /// Split a "label ... value" row at its last space: leaders
@@ -686,13 +797,8 @@ pub fn lineupSection(allocator: std.mem.Allocator, side: detail.LineupSide, tota
     return .{ .heading = heading, .rows = try keyValueLines(allocator, items, total, null) };
 }
 
-/// Team-stats group as a `Section` headed `Team stats`.
-pub fn teamStatsSection(allocator: std.mem.Allocator, stats: []const []const u8, total: usize) !Section {
-    return .{
-        .heading = try allocator.dupe(u8, "Team stats"),
-        .rows = try keyValueLines(allocator, stats, total, null),
-    };
-}
+pub const teamStatsSection = core.game_panels.teamStatsSection;
+pub const basketballLeadSection = core.game_panels.basketballLeadSection;
 
 /// Leaders group as a `LeadersSection` headed `Leaders`. The caller caps
 /// the slice (first 8) before composing, as before.
@@ -1020,7 +1126,12 @@ test "situation, linescore, and section builders agree on hostile input" {
     try std.testing.expectEqualStrings("AWY 2-10", lseq.heading.?);
     try std.testing.expectEqual(@as(usize, 0), lseq.rows.len);
 
-    const tseq = try teamStatsSection(arena, &.{ "AWY At Bats 35", "HOU At Bats 33" }, 52);
+    var sides = hostileParticipants();
+    sides[1].abbreviation = "HOU";
+    const tseq = try teamStatsSection(arena, .{
+        .participants = &sides,
+        .team_stats = &[_][]const u8{ "AWY At Bats 35", "HOU At Bats 33" },
+    }, 52);
     defer freeSection(arena, tseq);
     try std.testing.expectEqualStrings("Team stats", tseq.heading.?);
     try std.testing.expectEqual(@as(usize, 2), tseq.rows.len);

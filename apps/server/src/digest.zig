@@ -423,11 +423,7 @@ pub fn htmlWithZoneArt(allocator: std.mem.Allocator, sections: []const DigestSec
             defer allocator.free(href);
             // Query-param link in HTML, plain `+N more -> /…` line in
             // text: same visible text, so parity holds either way.
-            try w.writeAll("<a href=\"");
-            try render.escapeInto(w, href);
-            try w.writeAll("\">");
-            try render.escapeInto(w, pointer);
-            try w.writeAll("</a>\n");
+            try render.writeFittedHtmlLine(w, pointer, null, href);
         }
     }
     try w.writeAll("</pre><nav>");
@@ -551,19 +547,16 @@ fn datedHtml(
                 defer allocator.free(line);
                 const game_href = try core.domain.gameHref(allocator, section.league.slug, board.date, game);
                 defer allocator.free(game_href);
+                try sec.writer.writeAll("<span class=\"game-row\">");
                 try writeDatedHomeGameCell(allocator, line, section.league, game, &sec.writer, game_href);
-                try sec.writer.writeByte('\n');
+                try sec.writer.writeAll("\n</span>");
             }
             if (capped < board.games.len) {
                 const pointer = try std.fmt.allocPrint(allocator, "+{d} more -> /{s}?date={s}", .{ board.games.len - capped, board.league, day });
                 defer allocator.free(pointer);
                 const more_href = try datedLeagueHref(allocator, board.league, day);
                 defer allocator.free(more_href);
-                try sec.writer.writeAll("<a href=\"");
-                try render.escapeInto(&sec.writer, more_href);
-                try sec.writer.writeAll("\">");
-                try render.escapeInto(&sec.writer, pointer);
-                try sec.writer.writeAll("</a>\n");
+                try render.writeFittedHtmlLine(&sec.writer, pointer, null, more_href);
             }
         }
         const rendered = try sec.toOwnedSlice();
@@ -580,12 +573,8 @@ fn datedHtml(
     return out.toOwnedSlice();
 }
 
-/// Dated digest game cell: the home link shape. The fitted row splits into
-/// sibling anchors — every non-team chunk links the game view, each
-/// participant abbreviation wraps in a team link — with the live/upcoming
-/// color span around the siblings (a span containing anchors is valid
-/// HTML). Only non-empty abbreviations link: nameless bouts emit a single
-/// game link, so rows stay valid either way. Abbreviations match
+/// One game link covers the full row, with separate team links above it.
+/// Only non-empty abbreviations link. Abbreviations match
 /// positionally (away first, then home) so a truncated name can never
 /// steal another team's link. Unmatched tails (scores, status) ride the
 /// trailing game link. The line is ragged (fitted, trailing blanks
@@ -623,13 +612,7 @@ fn writeDatedHomeGameCell(allocator: std.mem.Allocator, line: []const u8, league
             if (part.abbreviation.len == 0) continue;
             if (std.mem.indexOf(u8, content[cursor..], part.abbreviation)) |rel| {
                 const at = cursor + rel;
-                if (at > cursor) {
-                    try w.writeAll("<a href=\"");
-                    try render.escapeInto(w, game_href);
-                    try w.writeAll("\">");
-                    try render.escapeInto(w, content[cursor..at]);
-                    try w.writeAll("</a>");
-                }
+                try render.escapeInto(w, content[cursor..at]);
                 const team_href = try std.fmt.allocPrint(allocator, "/{s}/{s}", .{ league.slug, part.abbreviation });
                 defer allocator.free(team_href);
                 try w.writeAll("<a href=\"");
@@ -641,13 +624,12 @@ fn writeDatedHomeGameCell(allocator: std.mem.Allocator, line: []const u8, league
             }
         }
     }
-    if (content[cursor..].len > 0) {
-        try w.writeAll("<a href=\"");
-        try render.escapeInto(w, game_href);
-        try w.writeAll("\">");
-        try render.escapeInto(w, content[cursor..]);
-        try w.writeAll("</a>");
-    }
+    try w.writeAll("<a class=\"game-target\" href=\"");
+    try render.escapeInto(w, game_href);
+    if (cursor == content.len) try w.writeAll("\" aria-label=\"Game details");
+    try w.writeAll("\">");
+    try render.escapeInto(w, content[cursor..]);
+    try w.writeAll("</a>");
     if (css != null) try w.writeAll("</span>");
 }
 
@@ -1224,17 +1206,30 @@ test "dated digest skips nothing-to-show sections without stray blanks" {
     const arena = std.testing.allocator;
     const day = "2026-09-10";
     const mlb_game: core.domain.Game = .{
-        .id = "2", .name = "TB at ATL", .starts_at = "2026-09-10T17:00Z", .state = "post", .status = "Final",
+        .id = "2",
+        .name = "TB at ATL",
+        .starts_at = "2026-09-10T17:00Z",
+        .state = "post",
+        .status = "Final",
         .participants = &.{
             .{ .id = "c", .name = "Tampa Bay Rays", .abbreviation = "TB", .score = "1", .winner = false, .home_away = "away" },
             .{ .id = "d", .name = "Atlanta Braves", .abbreviation = "ATL", .score = "3", .winner = true, .home_away = "home" },
         },
     };
     const stub_game: core.domain.Game = .{
-        .id = "9", .name = "", .starts_at = "", .state = "post", .status = "Final", .participants = &.{},
+        .id = "9",
+        .name = "",
+        .starts_at = "",
+        .state = "post",
+        .status = "Final",
+        .participants = &.{},
     };
     const nfl_game: core.domain.Game = .{
-        .id = "1", .name = "SF at LAR", .starts_at = "2026-09-10T17:00Z", .state = "post", .status = "Final",
+        .id = "1",
+        .name = "SF at LAR",
+        .starts_at = "2026-09-10T17:00Z",
+        .state = "post",
+        .status = "Final",
         .participants = &.{
             .{ .id = "a", .name = "San Francisco 49ers", .abbreviation = "SF", .score = "27", .winner = true, .home_away = "away" },
             .{ .id = "h", .name = "Los Angeles Rams", .abbreviation = "LAR", .score = "7", .winner = false, .home_away = "home" },
@@ -1255,8 +1250,7 @@ test "dated digest skips nothing-to-show sections without stray blanks" {
     // immediately followed by its single game row (no blank after header).
     // Page-wide widths count the stub board's slug (`ncaam`), so the slug
     // column is 5 wide here.
-    try std.testing.expect(std.mem.indexOf(u8, dated,
-        "mlb   TB    1 @ ATL   3 \xe2\x9c\x93       Final\n\nNFL  09-10\nnfl   SF   27 @ LAR   7 \xe2\x9c\x93       Final\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dated, "mlb   TB    1 @ ATL   3 \xe2\x9c\x93       Final\n\nNFL  09-10\nnfl   SF   27 @ LAR   7 \xe2\x9c\x93       Final\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, dated, "NCAAM") == null);
     try std.testing.expect(std.mem.indexOf(u8, dated, "NCAA Men") == null);
     try std.testing.expect(std.mem.indexOf(u8, dated, "\n\n\n") == null);

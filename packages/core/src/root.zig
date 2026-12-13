@@ -8,6 +8,8 @@ pub const schedule = @import("schedule.zig");
 pub const standings = @import("standings.zig");
 pub const cache = @import("cache.zig");
 pub const errors = @import("errors.zig");
+pub const game_panels = @import("game_panels.zig");
+pub const text_cells = @import("text_cells.zig");
 
 /// Authoritative-404 predicate (`GameNotFound`/`TeamNotFound`/
 /// `UnsupportedLeague`); see `errors.zig`.
@@ -24,4 +26,6 @@ test {
     _ = standings;
     _ = cache;
     _ = errors;
+    _ = game_panels;
+    _ = text_cells;
 }

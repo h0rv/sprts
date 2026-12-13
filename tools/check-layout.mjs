@@ -20,7 +20,9 @@ const events = [0, 2, 4].map(i => {
 const feeds = {
   scoreboard: { events },
   teams: { sports: [{ leagues: [{ teams: teams.map(team => ({ team })) }] }] },
-  schedule: { team: teams[1], events: [] },
+  schedule: { team: teams[1], events: [{ ...events[0], competitions: [{
+    ...events[0].competitions[0], status: { type: { state: 'post', shortDetail: 'Final' } },
+  }] }] },
   summary: { header: { competitions: events[0].competitions } },
   standings: { children: [{ name: 'East', standings: { entries: teams.map(team => ({ team, stats: [] })) } }] },
 };
@@ -76,7 +78,11 @@ function measure() {
 const upstream = createServer((req, res) => {
   const endpoint = req.url.split('?')[0].split('/').at(-1);
   res.setHeader('Content-Type', 'application/json');
-  res.end(JSON.stringify(feeds[endpoint] ?? {}));
+  if (endpoint === 'scoreboard' && req.url.includes('/nfl/')) {
+    const final = { type: { state: 'post', shortDetail: 'Final' } };
+    res.end(JSON.stringify({ events: events.map(event => ({ ...event, status: final,
+      competitions: [{ ...event.competitions[0], status: final }] })) }));
+  } else res.end(JSON.stringify(feeds[endpoint] ?? {}));
 });
 const upstreamPort = await listen(upstream);
 const reservation = createServer();
@@ -92,7 +98,12 @@ try {
   browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
   await page.route('**/*stream=sse*', route => route.fulfill({ contentType: 'text/event-stream', body: 'data: MLB\n\n' }));
-  const paths = ['/', '/mlb', '/mlb/PHI', '/mlb/100', '/mlb/standings', '/all?date=2026-09-06', '/:help', '/mlb/tour'];
+  const paths = ['/', '/mlb', '/nfl', '/mlb/PHI', '/mlb/100', '/mlb/standings', '/mlb/teams', '/all?date=2026-09-06', '/:help', '/mlb/tour'];
+  const targets = {
+    '/': '.scoreline', '/mlb': '.game-row', '/nfl': '.game-row',
+    '/mlb/PHI': '.link-row', '/mlb/100': '.game-sides .link-row',
+    '/mlb/standings': '.link-row', '/mlb/teams': '.link-row', '/all?date=2026-09-06': '.game-row',
+  };
   for (const path of paths) {
     const response = await page.goto(`http://127.0.0.1:${port}${path}`);
     assert.equal(response.status(), 200, path);
@@ -103,9 +114,58 @@ try {
       assert.deepEqual(result.errors, [], `${path} at ${width}px: ${result.errors[0]}`);
       if (path === '/mlb') assert(result.rows === 12 && result.spaces > 24, 'missing paired logos or ragged padding');
       if (path === '/mlb/PHI') assert.equal(result.rows, 4, 'missing team logo');
+      if (targets[path]) {
+        const row = page.locator(targets[path]).first();
+        await row.scrollIntoViewIfNeeded({ timeout: 2000 });
+        const errors = await row.evaluate(el => {
+          const errors = [];
+          const rect = el.getBoundingClientRect();
+          const primary = el.querySelector('a[id^="game-"], .game-target') ?? el.querySelector(':scope > a');
+          if (!primary) return ['missing primary link'];
+          const hit = (x, y) => document.elementFromPoint(x, y)?.closest('a');
+          for (const x of [rect.left + 1, rect.right - 2, rect.left + rect.width * 0.65]) {
+            if (hit(x, rect.bottom - 2) !== primary) errors.push(`row background at ${x}`);
+          }
+          const mark = el.querySelector('[aria-hidden="true"]')?.getBoundingClientRect();
+          if (mark && hit(mark.left + 30, mark.top + 5) !== primary) errors.push('logo');
+          for (const a of el.querySelectorAll('a')) {
+            const r = a.getClientRects()[0];
+            if (r?.width && hit(r.left + r.width / 2, r.top + r.height / 2) !== a) errors.push(a.href);
+          }
+          return errors;
+        });
+        assert.deepEqual(errors, [], `${path} at ${width}px: ${errors.join(', ')}`);
+      }
     }
   }
-  console.log('Layout and logo alignment passed at five widths.');
+  const live = await browser.newPage();
+  await live.clock.install();
+  const liveUrl = `http://127.0.0.1:${port}/mlb`;
+  await live.goto(liveUrl);
+  const markup = await live.content();
+  const revised = markup.replace('data-status="Bot 7th"', 'data-status="Top 8th"');
+  assert.notEqual(revised, markup);
+  let refreshes = 0;
+  await live.route(liveUrl, route => {
+    refreshes++;
+    if (refreshes === 1) return route.fulfill({ status: 502 });
+    return route.fulfill({ contentType: 'text/html', body: revised });
+  });
+  const toggle = live.getByRole('button', { name: 'Changes only' });
+  await toggle.click();
+  assert.equal(await live.locator('.game-row:visible').count(), 0);
+  const outage = live.waitForResponse(res => res.url() === liveUrl && res.status() === 502);
+  await live.clock.fastForward(16000);
+  await outage;
+  assert.equal(await live.locator('.live-controls [role="status"]').textContent(), 'Waiting for next refresh');
+  await live.clock.fastForward(31000);
+  await live.waitForFunction(() => document.querySelector('.live-controls [role="status"]').textContent === '1 changed');
+  assert.equal(await live.locator('.game-row:visible').count(), 1);
+  assert.equal(await live.locator('.game-row:visible a[id^="game-"]').getAttribute('id'), 'game-100');
+  await toggle.click();
+  assert.equal(await live.locator('.game-row:visible').count(), 3);
+  await live.close();
+  console.log('Layout, row links, logo alignment and live changes passed.');
 } finally {
   app.kill();
   upstream.close();

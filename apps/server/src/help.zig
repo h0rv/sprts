@@ -142,6 +142,8 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
         \\  /{league}/{id}                 one game, legacy numeric (all digits = game, else team; the human forms below are canonical links)
         \\  /{league}/{abbr}               one team, e.g. /mlb/phi
         \\  /{league}/{abbr}?date=YYYY-MM-DD team page for one day (prev/next flip days; footer links)
+        \\  /{league}/{abbr}?view=schedule   available games by month, with a running record
+        \\  /nfl/schedule                    NFL season calendar; /nfl/2025/schedule for a past season
         \\  /{league}/{date}/{away}-{home}[-N] game by date+teams, e.g. /mlb/2026-09-09/min-det (-2 = doubleheader game 2; curl -L follows the 302 to the numeric address)
         \\  /{league}/{date}/event[-N] Nth game on the day board, e.g. /ufc/2026-09-05/event-14 (bare event = 1; every game: bouts, sessions, fields, name-only duels; curl -L)
         \\  /{league}/{YYYY}/week{N}/{a}-{h}[-N] football week game, e.g. /nfl/2026/week1/ne-sea (curl -L)
@@ -153,7 +155,7 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
         \\  /{league}/{abbr}/last         last game (live when on, else most recent completed), redirects to it (curl -L; team page fallback, never 404)
         \\  /{league}/{abbr}/next         next scheduled game, redirects to it (curl -L; team page fallback, never 404)
         \\  /{league}/standings            current table, no date
-        \\  /{league}/teams                 team list as JSON (no text twin: picker payload)
+        \\  /{league}/teams                 team directory with abbreviations and names
         \\  /{league}/tour                  live terminal tour in the browser (xterm.js + SSE, read-only)
         \\  /tour                           all-leagues terminal tour (same player, /all feed)
         \\  /api/v1/leagues                leagues as JSON
@@ -169,6 +171,7 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
     try section(w, "FLAGS (every human route; JSON ignores display flags)", color);
     try w.writeAll(
         \\  color=0|1  width=N (52..200)  height=N (max games)
+        \\  plays=scoring  show only scoring plays on /{league}/{id}
         \\  quiet=0|1 (no header/footer)  oneline=0|1 (?0, text only)  format=text|html
         \\  date=YYYY-MM-DD|today|tomorrow|yesterday, default today in ET (scoreboard, all, team)  week=N (football only)
         \\  stream=sse (scoreboard text only, curl -N)  tz=utc (default et)
@@ -228,7 +231,7 @@ fn textHelp(arena: std.mem.Allocator, route: router.HelpRoute, color: bool) ![]u
 
 /// `?0` on the help page itself: the whole page as one line per topic.
 fn writeCompactHelp(w: *std.Io.Writer) !void {
-    try w.writeAll("sprts: / /all /{league} /{league}?date=YYYY-MM-DD /{league}?week=N(football) /{league}/{id}(legacy numeric: digits=game,else team; human slugs below are canonical) /{league}/{abbr} /{league}/{abbr}?date=YYYY-MM-DD /{league}/{abbr}/game(curl -L) /{league}/{abbr}/last(curl -L) /{league}/{abbr}/next(curl -L) /{league}/{date}/{away}-{home}[-N](curl -L) /{league}/{date}/event[-N](Nth game, curl -L) /{league}/{YYYY}/week{N}/{away}-{home}[-N](football, curl -L) /{league}/{YYYY}/week{N}/event[-N](football, curl -L) /{league}/standings /{league}/teams(JSON only) /{league}/tour /tour /api/v1/... /openapi.json /docs /llms.txt /healthz /:help\n");
+    try w.writeAll("sprts: / /all /{league} /{league}?date=YYYY-MM-DD /{league}?week=N(football) /{league}/{id}(legacy numeric: digits=game,else team; human slugs below are canonical) /{league}/{abbr} /{league}/{abbr}?date=YYYY-MM-DD /{league}/{abbr}/game(curl -L) /{league}/{abbr}/last(curl -L) /{league}/{abbr}/next(curl -L) /{league}/{date}/{away}-{home}[-N](curl -L) /{league}/{date}/event[-N](Nth game, curl -L) /{league}/{YYYY}/week{N}/{away}-{home}[-N](football, curl -L) /{league}/{YYYY}/week{N}/event[-N](football, curl -L) /{league}/standings /{league}/teams /{league}/tour /tour /api/v1/... /openapi.json /docs /llms.txt /healthz /:help\n");
     try w.writeAll("flags: color=0|1 width=N height=N quiet oneline(?0 text only) stream=sse format=text|html date=YYYY-MM-DD|today|tomorrow|yesterday week=N tz=utc art=off | aliases T A q 0 (long wins; later alias wins)\n");
     try w.writeAll("install: install -m755 tools/sprts ~/.local/bin/sprts\n");
     try w.writeAll("try: curl localhost:8080/mlb\n");
@@ -288,7 +291,7 @@ fn jsonHelp(arena: std.mem.Allocator) ![]u8 {
             .{ .name = "/{league}/{YYYY}/week{N}/{away}-{home}", .description = "Football week game by teams, canonical human address, 302 to the numeric game (-N = doubleheader game N; curl -L)" },
             .{ .name = "/{league}/{YYYY}/week{N}/event[-N]", .description = "Nth game of the football week, canonical human address, 302 to the numeric game (bare event = 1; curl -L)" },
             .{ .name = "/{league}/standings", .description = "Current table, no date, with streak and games-behind when supplied" },
-            .{ .name = "/{league}/teams", .description = "Team list: id, abbrev, name per team. JSON-only (no text twin: picker payload); the human path serves the same JSON body" },
+            .{ .name = "/{league}/teams", .description = "Team directory with abbreviations and names. Open a team to see its schedule." },
             .{ .name = "/{league}/tour", .description = "Live terminal tour in the browser: vendored xterm.js fed by the SSE stream, read-only (no keyboard control)" },
             .{ .name = "/tour", .description = "All-leagues terminal tour, same player on the /all feed" },
             .{ .name = "/api/v1/leagues", .description = "Leagues as JSON" },
@@ -303,7 +306,8 @@ fn jsonHelp(arena: std.mem.Allocator) ![]u8 {
         .flags = &[_]HelpEntry{
             .{ .name = "color=0|1", .description = "ANSI color (aliases T=0, A=1)" },
             .{ .name = "width=N", .description = "Total terminal columns, 52..200" },
-            .{ .name = "height=N", .description = "Max games shown" },
+            .{ .name = "height=N", .description = "Max games or plays shown" },
+            .{ .name = "plays=scoring", .description = "Show only scoring plays on /{league}/{id} in text or HTML" },
             .{ .name = "quiet=0|1", .description = "No header/footer (alias q)" },
             .{ .name = "oneline=0|1", .description = "One game per line, text only (alias 0)" },
             .{ .name = "format=text|html", .description = "Explicit response format" },
@@ -484,8 +488,7 @@ test "help text documents every route, flag, alias, install, and example" {
         "most relevant",
         "standings",
         "/{league}/teams",
-        "no text twin",
-        "picker",
+        "team directory with abbreviations and names",
         "/api/v1/",
         "/api/v1/all",
         "/openapi.json",

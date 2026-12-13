@@ -13,6 +13,18 @@ const table = @import("table.zig");
 const tz = @import("tz.zig");
 const vd = @import("view.zig");
 
+pub fn renderRoute(allocator: std.mem.Allocator, view: schedule.TeamView, route: router.TeamRoute, format: router.Format, color: bool) ![]u8 {
+    const expanded = router.teamSchedule(route, format);
+    return switch (format) {
+        .text => if (route.oneline)
+            renderTextOneLine(allocator, view, color, route.quiet)
+        else
+            renderTextMode(allocator, view, color, route.width, route.height, route.art, expanded),
+        .html => teamHtmlMode(allocator, view, view.league, route.width, route.height, route.art, expanded),
+        .json => renderJson(allocator, view),
+    };
+}
+
 /// Text view: logo mark, header (name, record, standing), LIVE row when
 /// present, today's upcoming games top-center, last results, then the
 /// next games. `height` reaches the overflow tails (`+N more (?height=M)`
@@ -22,14 +34,14 @@ const vd = @import("view.zig");
 /// block above the header is skipped outright — no dangling blank row —
 /// while the header and every section align exactly as with art on.
 pub fn renderTextArt(allocator: std.mem.Allocator, view: schedule.TeamView, color: bool, width: ?u16, height: ?u16, art: bool) ![]u8 {
+    return renderTextMode(allocator, view, color, width, height, art, false);
+}
+
+fn renderTextMode(allocator: std.mem.Allocator, view: schedule.TeamView, color: bool, width: ?u16, height: ?u16, art: bool, expanded: bool) ![]u8 {
     const cols: usize = @min(@max(width orelse 52, 52), 200);
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
-    // Flagged-day section title (`Today:` on today's page, `On M/D:` on
-    // an explicit `?date=` page).
-    const day_title = try flaggedTitle(allocator, view);
-    defer allocator.free(day_title);
     // Team logo mark above the header when the generator has one: raw
     // braille lines, no box, no padding (color sidecar when asked).
     const art_mark = if (art) core.art.teamArt(view.league, view.team.abbrev, .xs) else null;
@@ -62,6 +74,14 @@ pub fn renderTextArt(allocator: std.mem.Allocator, view: schedule.TeamView, colo
         defer allocator.free(line);
         try table.writeLine(w, line, cols, "2", color);
     }
+    if (expanded) {
+        try writeExpandedSchedule(allocator, w, view, view.league, .text, cols, color);
+        try w.print("\n/{s}\n", .{view.league});
+        try writeScheduleNav(allocator, w, view, view.league, .text, true);
+        return out.toOwnedSlice();
+    }
+    const day_title = try flaggedTitle(allocator, view);
+    defer allocator.free(day_title);
     if (view.live) |live| {
         try w.writeByte('\n');
         try table.writeLine(w, "LIVE NOW", cols, "1;31", color);
@@ -185,6 +205,7 @@ pub fn renderTextArt(allocator: std.mem.Allocator, view: schedule.TeamView, colo
             try w.print("more: /{s}/{s}?height={d}\n", .{ view.league, view.team.abbrev, reach });
         }
     }
+    try writeScheduleNav(allocator, w, view, view.league, .text, false);
     return out.toOwnedSlice();
 }
 
@@ -211,14 +232,14 @@ fn writeTeamGameFull(allocator: std.mem.Allocator, w: *std.Io.Writer, league_slu
 /// nav mirrors the scoreboard pages. Logo marks render as plain braille
 /// (no SGR in HTML). Sections breathe through blank lines, never rules.
 pub fn teamHtmlArt(allocator: std.mem.Allocator, view: schedule.TeamView, league_slug: []const u8, width: ?u16, height: ?u16, art: bool) ![]u8 {
+    return teamHtmlMode(allocator, view, league_slug, width, height, art, false);
+}
+
+fn teamHtmlMode(allocator: std.mem.Allocator, view: schedule.TeamView, league_slug: []const u8, width: ?u16, height: ?u16, art: bool, expanded: bool) ![]u8 {
     const cols: usize = @min(@max(width orelse 52, 52), 200);
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
-    // Flagged-day section title (`Today:` on today's page, `On M/D:` on
-    // an explicit `?date=` page).
-    const day_title = try flaggedTitle(allocator, view);
-    defer allocator.free(day_title);
     const title = try std.fmt.allocPrint(allocator, "{s} ({s})", .{ view.team.name, view.team.abbrev });
     defer allocator.free(title);
     try render.pageHead(w, title);
@@ -253,6 +274,16 @@ pub fn teamHtmlArt(allocator: std.mem.Allocator, view: schedule.TeamView, league
         defer allocator.free(line);
         try render.writeHtmlLine(w, allocator, line, cols, "dim", null);
     }
+    if (expanded) {
+        try writeExpandedSchedule(allocator, w, view, league_slug, .html, cols, false);
+        try w.writeAll("</pre><nav>");
+        try w.print("<a href=\"/{s}\">scores</a>", .{league_slug});
+        try writeScheduleNav(allocator, w, view, league_slug, .html, true);
+        try render.closePageWithNav(w);
+        return out.toOwnedSlice();
+    }
+    const day_title = try flaggedTitle(allocator, view);
+    defer allocator.free(day_title);
     if (view.live) |live| {
         try w.writeByte('\n');
         try render.writeHtmlLine(w, allocator, "LIVE NOW", cols, "live", null);
@@ -376,6 +407,7 @@ pub fn teamHtmlArt(allocator: std.mem.Allocator, view: schedule.TeamView, league
             try w.print("<a href=\"{s}\">more</a>", .{more_href});
         }
     }
+    try writeScheduleNav(allocator, w, view, league_slug, .html, false);
     try render.closePageWithNav(w);
     return out.toOwnedSlice();
 }
@@ -383,12 +415,15 @@ pub fn teamHtmlArt(allocator: std.mem.Allocator, view: schedule.TeamView, league
 /// One schedule row plus its probable starter as HTML, shared by every
 /// section so Today/Last/Next overflow all read the same.
 fn writeTeamGameFullHtml(allocator: std.mem.Allocator, w: *std.Io.Writer, league_slug: []const u8, own_abbr: []const u8, game: schedule.GameRef, css: ?[]const u8, cols: usize) !void {
+    const linked_note = game.id.len > 0 and game.probable.len > 0;
+    if (linked_note) try w.writeAll("<span class=\"schedule-row\">");
     try teamGameHtml(allocator, w, league_slug, own_abbr, game, css, cols);
     if (game.probable.len > 0) {
         const line = try std.fmt.allocPrint(allocator, "  Probable: {s}", .{game.probable});
         defer allocator.free(line);
         try render.writeHtmlLine(w, allocator, line, cols, "dim", null);
     }
+    if (linked_note) try w.writeAll("</span>");
 }
 
 /// One schedule row as HTML: the fitted line linking to the game view
@@ -398,29 +433,153 @@ fn writeTeamGameFullHtml(allocator: std.mem.Allocator, w: *std.Io.Writer, league
 fn teamGameHtml(allocator: std.mem.Allocator, w: *std.Io.Writer, league: []const u8, own_abbr: []const u8, game: schedule.GameRef, css: ?[]const u8, cols: usize) !void {
     const line = try vd.gameLine(allocator, game);
     defer allocator.free(line);
-    const trimmed = try vd.fitLine(allocator, line, cols, null, false);
-    defer allocator.free(trimmed);
     const href = try vd.scheduleGameHref(allocator, league, own_abbr, game);
     defer allocator.free(href);
-    if (game.id.len > 0) {
-        try w.writeAll("<a href=\"");
-        try render.escapeInto(w, href);
-        try w.writeAll("\">");
-    }
-    if (css) |class| {
-        try w.writeAll("<span class=\"");
-        try w.writeAll(class);
-        try w.writeAll("\">");
-    }
-    try render.escapeInto(w, trimmed);
-    if (css != null) try w.writeAll("</span>");
-    if (game.id.len > 0) try w.writeAll("</a>");
-    try w.writeByte('\n');
+    try render.writeHtmlLine(w, allocator, line, cols, css, if (game.id.len > 0) href else null);
 }
 
 /// Wrapper with art on: existing callers keep rendering exactly as before.
 pub fn teamHtml(allocator: std.mem.Allocator, view: schedule.TeamView, league_slug: []const u8, width: ?u16, height: ?u16) ![]u8 {
     return teamHtmlArt(allocator, view, league_slug, width, height, true);
+}
+
+const ScheduleRow = struct {
+    game: schedule.GameRef,
+    day: []const u8,
+
+    fn init(allocator: std.mem.Allocator, game: schedule.GameRef) !ScheduleRow {
+        const day = try vd.gameDay(allocator, game.date);
+        return .{ .game = game, .day = if (core.date.validate(day)) day else "" };
+    }
+
+    fn lessThan(_: void, lhs: ScheduleRow, rhs: ScheduleRow) bool {
+        // Unknown dates go last. For the same Eastern day, sort by the
+        // feed's UTC timestamp (also orders the games in a doubleheader).
+        if (lhs.day.len == 0) return false;
+        if (rhs.day.len == 0) return true;
+        return switch (std.mem.order(u8, lhs.day, rhs.day)) {
+            .eq => std.mem.lessThan(u8, lhs.game.date, rhs.game.date),
+            .lt => true,
+            .gt => false,
+        };
+    }
+};
+
+const RunningRecord = struct {
+    wins: usize = 0,
+    losses: usize = 0,
+    draws: usize = 0,
+
+    fn add(self: *RunningRecord, game: schedule.GameRef) bool {
+        // These are the provider's explicit final-result markers, not a
+        // guess from the date or from scores on an unfinished game.
+        if (!std.mem.eql(u8, game.state, "post") or game.our_score.len == 0 or game.opp_score.len == 0) return false;
+        if (std.mem.startsWith(u8, game.result, "W ")) {
+            self.wins += 1;
+        } else if (std.mem.startsWith(u8, game.result, "L ")) {
+            self.losses += 1;
+        } else if (std.mem.startsWith(u8, game.result, "D ")) {
+            self.draws += 1;
+        } else return false;
+        return true;
+    }
+};
+
+fn interruption(status: []const u8) bool {
+    for ([_][]const u8{ "Postponed", "PPD", "Canceled", "Cancelled", "Suspended", "Abandoned", "Delayed" }) |label| {
+        if (std.ascii.startsWithIgnoreCase(status, label)) return true;
+    }
+    return false;
+}
+
+const ScheduleFormat = enum { text, html };
+
+/// Show the schedule we actually have. TeamView has neither season coverage
+/// nor a competition phase, so don't label the feed as a complete season or
+/// split playoffs based on dates, opponents, or the league.
+fn writeExpandedSchedule(allocator: std.mem.Allocator, w: *std.Io.Writer, view: schedule.TeamView, league: []const u8, format: ScheduleFormat, cols: usize, color: bool) !void {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    var rows: std.ArrayList(ScheduleRow) = .empty;
+    var live = view.live;
+    for ([_][]const schedule.GameRef{ view.extra_past, view.last, view.next, view.extra_next }) |games| {
+        for (games) |scheduled| {
+            var game = scheduled;
+            if (view.live) |now| {
+                if (now.id.len > 0 and std.mem.eql(u8, now.id, scheduled.id)) {
+                    // Use the live join in place of the schedule's preview.
+                    game = live orelse continue;
+                    live = null;
+                }
+            }
+            try rows.append(temp, try ScheduleRow.init(temp, game));
+        }
+    }
+    if (live) |game| try rows.append(temp, try ScheduleRow.init(temp, game));
+    std.mem.sort(ScheduleRow, rows.items, {}, ScheduleRow.lessThan);
+
+    try w.writeByte('\n');
+    try writeScheduleLine(allocator, w, format, "Available schedule (ET)", cols, color);
+    if (rows.items.len == 0) {
+        try writeScheduleLine(allocator, w, format, "No games scheduled.", cols, color);
+        return;
+    }
+    try writeScheduleLine(allocator, w, format, "Running record is for games shown.", cols, color);
+
+    var current_month: ?[]const u8 = null;
+    var record: RunningRecord = .{};
+    for (rows.items) |row| {
+        const month = if (row.day.len == 0) "Date unknown" else row.day[0..7];
+        if (current_month == null or !std.mem.eql(u8, current_month.?, month)) {
+            try w.writeByte('\n');
+            try writeScheduleLine(allocator, w, format, month, cols, color);
+            current_month = month;
+        }
+        var game = row.game;
+        if (interruption(game.status)) {
+            // The upcoming formatter can carry a stale kickoff even when
+            // ESPN says the game is postponed. Display its status instead.
+            game.result = if (std.mem.eql(u8, game.state, "pre"))
+                try temp.print("{s} {s} {s}", .{ if (std.mem.eql(u8, game.home_away, "away")) "at" else "vs", game.opponent_abbrev, game.status })
+            else
+                game.status;
+        } else if (record.add(game)) {
+            game.result = if (record.draws == 0)
+                try temp.print("{s}  ({d}-{d})", .{ game.result, record.wins, record.losses })
+            else
+                try temp.print("{s}  ({d}-{d}-{d})", .{ game.result, record.wins, record.losses, record.draws });
+        }
+        switch (format) {
+            .text => try writeTeamGameFull(allocator, w, league, view.team.abbrev, game, cols, color),
+            .html => try writeTeamGameFullHtml(allocator, w, league, view.team.abbrev, game, if (std.mem.eql(u8, game.state, "in")) "live" else null, cols),
+        }
+    }
+}
+
+fn writeScheduleLine(allocator: std.mem.Allocator, w: *std.Io.Writer, format: ScheduleFormat, line: []const u8, cols: usize, color: bool) !void {
+    switch (format) {
+        .text => try table.writeLine(w, line, cols, null, color),
+        .html => try render.writeHtmlLine(w, allocator, line, cols, null, null),
+    }
+}
+
+fn writeScheduleNav(allocator: std.mem.Allocator, w: *std.Io.Writer, view: schedule.TeamView, league: []const u8, format: ScheduleFormat, expanded: bool) !void {
+    const day = if (!view.date_is_today and core.date.validate(view.date)) view.date else null;
+    const href = if (day) |date|
+        try allocator.print("/{s}/{s}?date={s}{s}", .{ league, view.team.abbrev, date, if (expanded) "" else "&view=schedule" })
+    else
+        try allocator.print("/{s}/{s}{s}", .{ league, view.team.abbrev, if (expanded) "" else "?view=schedule" });
+    defer allocator.free(href);
+    const label = if (expanded) "overview" else "schedule";
+    switch (format) {
+        .text => try w.print("{s}: {s}\n", .{ label, href }),
+        .html => {
+            try w.writeAll("<a href=\"");
+            try render.escapeInto(w, href);
+            try w.print("\">{s}</a>", .{label});
+        },
+    }
 }
 
 /// Flagged-day section title: `Today:` on today's page, `On M/D:` on an
@@ -511,6 +670,98 @@ fn testView() schedule.TeamView {
             .result = "3-2 Top 7th",
         },
     };
+}
+
+test "expanded team schedule groups the parsed fixture and counts only decided games" {
+    const a = std.testing.allocator;
+    var view = testView();
+    view.date = "2026-09-07";
+    view.date_is_today = false;
+    var first = view.last[0];
+    first.id = "101";
+    first.date = "2026-09-01T01:10Z"; // August 31 in Eastern time.
+    var draw = first;
+    draw.id = "102";
+    draw.date = "2026-09-02T17:10Z";
+    draw.our_score = "2";
+    draw.opp_score = "2";
+    draw.result = "D 2-2";
+    var lost = first;
+    lost.id = "103";
+    lost.date = "2026-09-06T17:10Z";
+    lost.our_score = "1";
+    lost.opp_score = "3";
+    lost.result = "L 1-3";
+    var postponed = lost;
+    postponed.id = "104";
+    postponed.date = "2026-09-03T17:10Z";
+    postponed.status = "Postponed"; // A stale result must not count.
+    var awaiting_reschedule = view.next[1];
+    awaiting_reschedule.id = "106";
+    awaiting_reschedule.date = "2026-09-04T17:10Z";
+    awaiting_reschedule.status = "PPD";
+    var upcoming = view.next[1];
+    upcoming.id = "105";
+    upcoming.date = "2026-10-02T17:10Z";
+    upcoming.probable = "Starter & Co.";
+    view.extra_past = &.{ draw, first };
+    view.last = &.{ lost, postponed };
+    view.next = &.{ awaiting_reschedule, view.next[0] };
+    view.extra_next = &.{upcoming};
+
+    const route = router.parse("/mlb/PHI?view=schedule&date=2026-09-07&height=1&width=100&art=off").team;
+    const text = try renderRoute(a, view, route, .text, false);
+    defer a.free(text);
+    const html = try renderRoute(a, view, route, .html, false);
+    defer a.free(html);
+    for ([_][]const u8{ text, html }) |body| {
+        var rest: []const u8 = body;
+        for ([_][]const u8{
+            "Available schedule (ET)",
+            "2026-08\n",
+            "08-31 vs NYM W 5-3  (1-0)",
+            "2026-09\n",
+            "09-02 vs NYM D 2-2  (1-0-1)",
+            "09-03 vs NYM Postponed",
+            "09-04 at ATL PPD",
+            "09-06 vs NYM L 1-3  (1-1-1)",
+            "09-07 vs ATL 3-2 Top 7th",
+            "2026-10\n",
+            "10-02 at ATL 1:05 PM",
+        }) |line| {
+            const found = std.mem.indexOf(u8, rest, line) orelse return error.TestExpectedEqual;
+            rest = rest[found + line.len ..];
+        }
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "09-07 vs ATL"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, body, 1, "Playoffs"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, body, 1, "Last 5:"));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/mlb/2026-08-31/nym-phi\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"schedule-row\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "Probable: Starter &amp; Co.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/mlb/PHI?date=2026-09-07\">overview") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "\x1b[") == null);
+
+    const overview_route = router.parse("/mlb/PHI?date=2026-09-07&art=off").team;
+    const overview = try renderRoute(a, view, overview_route, .html, false);
+    defer a.free(overview);
+    try std.testing.expect(std.mem.indexOf(u8, overview, "Last 5:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, overview, "href=\"/mlb/PHI?date=2026-09-07&amp;view=schedule\">schedule") != null);
+    const json = try renderRoute(a, view, route, .json, false);
+    defer a.free(json);
+    const overview_json = try renderRoute(a, view, overview_route, .json, false);
+    defer a.free(overview_json);
+    try std.testing.expectEqualStrings(overview_json, json);
+}
+
+test "expanded team schedule can be empty" {
+    const a = std.testing.allocator;
+    const view: schedule.TeamView = .{ .league = "mlb", .league_name = "MLB", .team = .{ .id = "22", .abbrev = "PHI", .name = "Philadelphia Phillies" } };
+    const route = router.parse("/mlb/PHI?view=schedule&art=off").team;
+    const text = try renderRoute(a, view, route, .text, false);
+    defer a.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Available schedule (ET)\nNo games scheduled.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "overview: /mlb/PHI") != null);
 }
 
 test "team text shows header, live, last, and next with probables" {

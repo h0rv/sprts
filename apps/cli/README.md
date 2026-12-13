@@ -50,12 +50,16 @@ sprts-tui --help
 | s           | Standings           |
 | /           | Filter              |
 | r           | Refresh             |
+| c           | Show only games whose score or status changed, or return to all games |
+| v           | Cycle between the game summary, team stats and lead chart when available |
 | a           | Toggle auto-refresh |
 | ?           | This help           |
 | q           | Quit                |
 
 Views: leagues picker -> scoreboard -> game detail -> team schedule, plus
-standings off `s`. Press Enter or click a row to open it. Team schedules link back to individual games. Dates and kickoff times on those schedules use Eastern time. Press `b` to go back.
+standings off `s`. Press `c` on a scoreboard to filter the latest refresh. The first load sets the baseline. A failed refresh leaves the last good board in place. Press Enter or click a row to open it. Team schedules link back to individual games. Dates and kickoff times on those schedules use Eastern time. Press `b` to go back.
+
+Live football shows the ball spot above the team rows when the feed supplies it. Basketball lead charts appear only when the scoring feed supports them.
 
 ## `--plain` / SSE behavior
 

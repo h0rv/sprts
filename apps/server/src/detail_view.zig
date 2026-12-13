@@ -17,6 +17,16 @@ const table = @import("table.zig");
 const tz = @import("tz.zig");
 const vd = @import("view.zig");
 
+/// Select the play feed without touching the cached game or its JSON data.
+pub fn renderRoute(allocator: std.mem.Allocator, game: detail.GameDetail, route: router.GameRoute, format: router.Format, color: bool, mtime_s: i64) ![]u8 {
+    if (format == .json) return json(allocator, game);
+    if (router.gameOneLine(route, format)) return renderTextOneLine(allocator, game, color, route.quiet);
+    if (format == .html) return gamePage(allocator, game, route.width, route.height, mtime_s, route.scoring_only);
+    var shown = game;
+    if (route.scoring_only) shown.plays = &.{};
+    return renderText(allocator, shown, color, route.width, route.height);
+}
+
 pub fn json(allocator: std.mem.Allocator, game: detail.GameDetail) ![]u8 {
     // Validated through the shared `render.validatedJson` gate — see it
     // for why strict `z.serializeAndValidate` is unusable process-wide
@@ -133,6 +143,18 @@ pub fn renderText(allocator: std.mem.Allocator, game: detail.GameDetail, color: 
             defer vd.freeLines(allocator, play_lines);
             for (play_lines) |line| try table.writeLine(w, line, cols, null, color);
         }
+    } else if (game.football_situation) |situation| {
+        if (try detail.formatFootballSituation(allocator, situation)) |chip| {
+            defer allocator.free(chip);
+            try w.writeByte('\n');
+            const chip_lines = try table.wrapLines(allocator, chip, cols);
+            defer vd.freeLines(allocator, chip_lines);
+            for (chip_lines) |line| try table.writeLine(w, line, cols, "1;31", color);
+            if (try detail.formatFootballFieldForParticipants(allocator, situation, game.participants)) |field| {
+                defer allocator.free(field);
+                try table.writeLine(w, field, cols, null, color);
+            }
+        }
     }
     if (game.decisions.len > 0 or hasProbables(game)) {
         try w.writeByte('\n');
@@ -148,6 +170,12 @@ pub fn renderText(allocator: std.mem.Allocator, game: detail.GameDetail, color: 
                 try table.writeLine(w, line, cols, null, color);
             }
         }
+    }
+    if (try vd.basketballLeadSection(allocator, game, cols)) |chart| {
+        defer vd.freeSection(allocator, chart);
+        try w.writeByte('\n');
+        try table.writeLine(w, chart.heading.?, cols, "2", color);
+        for (chart.rows) |line| try table.writeLine(w, line, cols, null, color);
     }
     if (game.plays.len > 0) {
         try w.writeByte('\n');
@@ -224,11 +252,9 @@ pub fn renderText(allocator: std.mem.Allocator, game: detail.GameDetail, color: 
         defer allocator.free(series_line);
         try table.writeLine(w, series_line, cols, null, color);
     }
-    // depth: box-score team totals (optional; skipped when the provider
-    // supplies none). Capped like Leaders: first 8 lines, no trailer.
     if (game.team_stats.len > 0) {
         try w.writeByte('\n');
-        const tstats = try vd.teamStatsSection(allocator, game.team_stats[0..@min(game.team_stats.len, 8)], cols);
+        const tstats = try vd.teamStatsSection(allocator, game, cols);
         defer vd.freeSection(allocator, tstats);
         try table.writeLine(w, tstats.heading.?, cols, "2", color);
         for (tstats.rows) |line| {
@@ -239,7 +265,7 @@ pub fn renderText(allocator: std.mem.Allocator, game: detail.GameDetail, color: 
     if (game.injuries.len > 0) {
         try w.writeByte('\n');
         try table.writeLine(w, "Injuries", cols, "2", color);
-        const rows = try vd.keyValueLines(allocator, game.injuries, cols, null);
+        const rows = try vd.injuryLines(allocator, game.injuries, cols);
         defer vd.freeLines(allocator, rows);
         for (rows) |line| {
             try w.writeAll(line);
@@ -275,6 +301,10 @@ pub fn detailHtml(allocator: std.mem.Allocator, game: detail.GameDetail, width: 
 /// live script; final games render exactly as `detailHtml` always did
 /// (no marker, no div, no script — static bytes unchanged).
 pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, width: ?u16, height: ?u16, mtime_s: i64) ![]u8 {
+    return gamePage(allocator, game, width, height, mtime_s, false);
+}
+
+fn gamePage(allocator: std.mem.Allocator, game: detail.GameDetail, width: ?u16, height: ?u16, mtime_s: i64, scoring_only: bool) ![]u8 {
     const cols: usize = @min(@max(width orelse 52, 52), 200);
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -355,6 +385,18 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
             defer vd.freeLines(allocator, play_lines);
             for (play_lines) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
         }
+    } else if (game.football_situation) |situation| {
+        if (try detail.formatFootballSituation(allocator, situation)) |chip| {
+            defer allocator.free(chip);
+            try w.writeByte('\n');
+            const chip_lines = try table.wrapLines(allocator, chip, cols);
+            defer vd.freeLines(allocator, chip_lines);
+            for (chip_lines) |line| try render.writeHtmlLine(w, allocator, line, cols, "live", null);
+            if (try detail.formatFootballFieldForParticipants(allocator, situation, game.participants)) |field| {
+                defer allocator.free(field);
+                try render.writeHtmlLine(w, allocator, field, cols, null, null);
+            }
+        }
     }
     if (game.decisions.len > 0 or hasProbables(game)) {
         try w.writeByte('\n');
@@ -371,7 +413,13 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
             }
         }
     }
-    if (game.plays.len > 0) {
+    if (try vd.basketballLeadSection(allocator, game, cols)) |chart| {
+        defer vd.freeSection(allocator, chart);
+        try w.writeByte('\n');
+        try render.writeHtmlLine(w, allocator, chart.heading.?, cols, "dim", null);
+        for (chart.rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
+    }
+    if (game.plays.len > 0 and !scoring_only) {
         try w.writeByte('\n');
         const limit: usize = @min(height orelse 5, game.plays.len);
         const start = game.plays.len - limit;
@@ -380,7 +428,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         try render.writeHtmlLine(w, allocator, plays.heading.?, cols, "dim", null);
         for (plays.rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
         if (start > 0) {
-            try writeMorePlays(w, allocator, start, game.plays.len, cols);
+            try writeMorePlays(w, allocator, start, game.plays.len, cols, false);
         }
     } else if (game.scoring_plays.len > 0) {
         try w.writeByte('\n');
@@ -391,7 +439,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         try render.writeHtmlLine(w, allocator, scoring.heading.?, cols, "dim", null);
         for (scoring.rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
         if (start > 0) {
-            try writeMorePlays(w, allocator, start, game.scoring_plays.len, cols);
+            try writeMorePlays(w, allocator, start, game.scoring_plays.len, cols, scoring_only);
         }
     }
     if (game.pitches.len > 0) {
@@ -425,10 +473,9 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         defer allocator.free(series_line);
         try render.writeHtmlLine(w, allocator, series_line, cols, null, null);
     }
-    // depth: box-score team totals (optional; skipped when absent).
     if (game.team_stats.len > 0) {
         try w.writeByte('\n');
-        const tstats = try vd.teamStatsSection(allocator, game.team_stats[0..@min(game.team_stats.len, 8)], cols);
+        const tstats = try vd.teamStatsSection(allocator, game, cols);
         defer vd.freeSection(allocator, tstats);
         try render.writeHtmlLine(w, allocator, tstats.heading.?, cols, "dim", null);
         for (tstats.rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
@@ -436,7 +483,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
     if (game.injuries.len > 0) {
         try w.writeByte('\n');
         try render.writeHtmlLine(w, allocator, "Injuries", cols, "dim", null);
-        const rows = try vd.keyValueLines(allocator, game.injuries, cols, null);
+        const rows = try vd.injuryLines(allocator, game.injuries, cols);
         defer vd.freeLines(allocator, rows);
         for (rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
     }
@@ -455,6 +502,9 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
     }
     try w.writeAll("<nav>");
     try w.print("<a href=\"/{s}?date={s}\">scores</a>", .{ game.league, game.date });
+    if (game.plays.len > 0 and (game.scoring_plays.len > 0 or scoring_only)) {
+        try w.writeAll(if (scoring_only) "<a href=\"?format=html\">all plays</a>" else "<a href=\"?plays=scoring&amp;format=html\">scoring only</a>");
+    }
     // Canonical self address: the human slug form when the game carries
     // one, numeric legacy fallback when absent. The API twin below stays
     // numeric (JSON keeps ids, no slug twin — see router).
@@ -466,10 +516,10 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
     return out.toOwnedSlice();
 }
 
-fn writeMorePlays(w: *std.Io.Writer, allocator: std.mem.Allocator, remaining: usize, count: usize, cols: usize) !void {
+fn writeMorePlays(w: *std.Io.Writer, allocator: std.mem.Allocator, remaining: usize, count: usize, cols: usize, scoring_only: bool) !void {
     const more = try allocator.print("+{d} more (?height={d})", .{ remaining, count });
     defer allocator.free(more);
-    const href = try allocator.print("?height={d}&format=html", .{count});
+    const href = try allocator.print("?height={d}&format=html{s}", .{ count, if (scoring_only) "&plays=scoring" else "" });
     defer allocator.free(href);
     try render.writeHtmlLine(w, allocator, more, cols, "dim", href);
 }
@@ -641,6 +691,45 @@ test "detail text shows the live situation chip" {
     try std.testing.expect(std.mem.indexOf(u8, output, "Test Pitcher vs Test Batter") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Pitch 4 : Strike 2 Foul") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "\x1b[1;31m") != null);
+}
+
+test "live football detail shows the same position in HTML and plain text" {
+    const allocator = std.testing.allocator;
+    var game = testDetail();
+    game.league = "nfl";
+    game.league_name = "NFL";
+    game.state = "in";
+    game.participants = &.{
+        .{ .id = "12", .name = "Chiefs", .abbreviation = "KC", .score = "14", .winner = false, .home_away = "home" },
+        .{ .id = "21", .name = "Eagles", .abbreviation = "PHI", .score = "24", .winner = false, .home_away = "away" },
+    };
+    game.football_situation = .{
+        .possession = "PHI",
+        .down = 1,
+        .distance = 1,
+        .down_distance = "1st & Goal",
+        .ball_on = "KC 1",
+        .is_red_zone = true,
+    };
+    const output = try renderText(allocator, game, false, 52, null);
+    defer allocator.free(output);
+    const row = "PHI ball | 1st & Goal at KC 1 | RED ZONE";
+    const field = "PHI [|----:----|----:---o|] KC";
+    try std.testing.expect(std.mem.find(u8, output, row) != null);
+    try std.testing.expect(std.mem.find(u8, output, field) != null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1b[") == null);
+    const page = try detailHtml(allocator, game, 52, null);
+    defer allocator.free(page);
+    try std.testing.expect(std.mem.find(u8, page, "<span class=\"live\">PHI ball | 1st &amp; Goal at KC 1 | RED ZONE") != null);
+    const visible = try vd.expectVisibleParity(allocator, page);
+    defer allocator.free(visible);
+    try std.testing.expect(std.mem.find(u8, visible, row) != null);
+    try std.testing.expect(std.mem.find(u8, visible, field) != null);
+    const wire = try json(allocator, game);
+    defer allocator.free(wire);
+    const parsed = try std.json.parseFromSlice(detail.GameDetail, allocator, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("KC 1", parsed.value.football_situation.?.ball_on.?);
 }
 
 test "detail text truncates unicode and long names without splitting" {
@@ -895,24 +984,10 @@ test "detail depth team stats render with data and skip without" {
     const output = try renderText(std.testing.allocator, game, false, null, null);
     defer std.testing.allocator.free(output);
     try std.testing.expect(std.mem.indexOf(u8, output, "Team stats") != null);
-    // Aligned form: label, shared value column, value (`ATL At Bats … 35`).
-    try std.testing.expect(std.mem.indexOf(u8, output, "ATL At Bats") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "35") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\x1b[") == null);
+    try std.testing.expect(std.mem.find(u8, output, "Team stats\n         ATL  PHI\nAt Bats   35   33\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "At Bats"));
+    try std.testing.expect(std.mem.find(u8, output, "\x1b[") == null);
     _ = try std.unicode.Utf8View.init(output);
-    // Values share one right column: both stat rows end at the same width
-    // with their values flush right.
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    var widths: [2]usize = .{ 0, 0 };
-    var n: usize = 0;
-    while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, "At Bats") == null) continue;
-        try std.testing.expect(n < widths.len);
-        widths[n] = line.len;
-        n += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), n);
-    try std.testing.expectEqual(widths[0], widths[1]);
 
     const bare = try renderText(std.testing.allocator, testDetail(), false, null, null);
     defer std.testing.allocator.free(bare);
@@ -935,6 +1010,44 @@ test "detail depth team stats html escapes and carries no ansi" {
     const bare = try detailHtml(std.testing.allocator, testDetail(), null, null);
     defer std.testing.allocator.free(bare);
     try std.testing.expect(std.mem.indexOf(u8, bare, "Team stats") == null);
+}
+
+test "detail basketball lead chart has HTML and text parity with either play filter" {
+    const allocator = std.testing.allocator;
+    var game = familyNba();
+    var teams = game.participants[0..2].*;
+    teams[0].score = "7";
+    teams[1].score = "4";
+    game.participants = &teams;
+    game.team_stats = &.{ "BOS Assists 9", "LAL Assists 8" };
+    game.scoring_plays = &.{
+        .{ .period = "Q1", .text = "First basket", .away_score = "2", .home_score = "0" },
+        .{ .period = "Q1", .text = "Tie basket", .away_score = "2", .home_score = "2" },
+        .{ .period = "Q2", .text = "Home basket", .away_score = "2", .home_score = "4" },
+        .{ .period = "Q2", .text = "Away two", .away_score = "4", .home_score = "4" },
+        .{ .period = "Q2", .text = "Away three", .away_score = "7", .home_score = "4" },
+    };
+    game.plays = &.{.{ .period = "Q2", .clock = "0:00", .text = "Game over", .away_score = "7", .home_score = "4" }};
+    const chart = (try vd.basketballLeadSection(allocator, game, 52)).?;
+    defer vd.freeSection(allocator, chart);
+    for ([_][]const u8{ "/nba/123?height=1", "/nba/123?height=1&plays=scoring" }) |path| {
+        const route = router.parse(path).game;
+        const body = try renderRoute(allocator, game, route, .text, false, 0);
+        defer allocator.free(body);
+        const page = try renderRoute(allocator, game, route, .html, false, 0);
+        defer allocator.free(page);
+        const visible = try vd.expectVisibleParity(allocator, page);
+        defer allocator.free(visible);
+        try expectRowInBoth(body, visible, chart.heading.?, 52, false);
+        for (chart.rows) |line| try expectRowInBoth(body, visible, line, 52, false);
+        try expectRowInBoth(body, visible, "Assists    9    8", 52, true);
+        try expectRowInBoth(body, visible, "BOS closed on a 5-0 run", 52, false);
+        try std.testing.expectEqual(!route.scoring_only, std.mem.find(u8, body, "Game over") != null);
+        try std.testing.expectEqual(route.scoring_only, std.mem.find(u8, body, "Away three") != null);
+        try std.testing.expect(std.mem.find(u8, body, "First basket") == null);
+        try expectNoAnsiAndFit(body, 52);
+        try expectNoAnsiAndFit(visible, 52);
+    }
 }
 
 test "detail depth team stats ride the json wire format additively" {
@@ -1466,7 +1579,7 @@ test "hostile detail sections read identically in text and HTML" {
     defer vd.freeLeadersSection(arena, leaders);
     try expectRowInBoth(text2, seen2, leaders.heading, cols, false);
     for (leaders.block.lines, leaders.block.is_header) |row, header| try expectRowInBoth(text2, seen2, row, cols, !header);
-    const tstats = try vd.teamStatsSection(arena, game.team_stats, cols);
+    const tstats = try vd.teamStatsSection(arena, game, cols);
     defer vd.freeSection(arena, tstats);
     for (tstats.rows) |row| try expectRowInBoth(text, seen, row, cols, true);
     // Hostile chrome folds the same way on both sides: no raw control,
@@ -1963,7 +2076,7 @@ fn expectDetailParity(game: detail.GameDetail) !void {
     }
     // Team stats: heading fitted, rows raw.
     if (game.team_stats.len > 0) {
-        const tstats = try vd.teamStatsSection(arena, game.team_stats[0..@min(game.team_stats.len, 8)], cols);
+        const tstats = try vd.teamStatsSection(arena, game, cols);
         defer vd.freeSection(arena, tstats);
         try expectRowInBoth(body, seen, tstats.heading.?, cols, false);
         for (tstats.rows) |row| try expectRowInBoth(body, seen, row, cols, true);
@@ -1975,7 +2088,7 @@ test "family mlb renders every supported section in text and HTML" {
     const game = familyMlb();
     const body = try renderText(arena, game, false, null, null);
     defer arena.free(body);
-    for ([_][]const u8{ "Final", "TV: ESPN", "Citizens Bank Park (42793)", "R   H   E", "85-58", "80-63", "W: Dylan Lee", "SV: Raisel Iglesias", "SP PHI: Aaron Nola", "Scoring plays", "Riley tripled", "Lineups", "Ronald Acuna Jr.", "Team stats", "ATL At Bats", "Series: ATL leads" }) |token| {
+    for ([_][]const u8{ "Final", "TV: ESPN", "Citizens Bank Park (42793)", "R   H   E", "85-58", "80-63", "W: Dylan Lee", "SV: Raisel Iglesias", "SP PHI: Aaron Nola", "Scoring plays", "Riley tripled", "Lineups", "Ronald Acuna Jr.", "Team stats", "At Bats", "Series: ATL leads" }) |token| {
         try std.testing.expect(std.mem.indexOf(u8, body, token) != null);
     }
     // Hostile broadcaster escapes in HTML, visible text keeps the raw `&<>`.
@@ -2340,6 +2453,29 @@ test "detail sp stat line renders parenthesized stats and bare fallback" {
     try std.testing.expect(std.mem.indexOf(u8, skipped_page, "SP ") == null);
 }
 
+test "scoring filter keeps the original play feed and carries through expansion" {
+    const allocator = std.testing.allocator;
+    var game = testDetail();
+    game.plays = &.{.{ .period = "Q1", .clock = "8:22", .text = "Pass incomplete", .away_score = "0", .home_score = "0" }};
+    game.scoring_plays = &.{
+        .{ .period = "Q1", .text = "First score", .away_score = "0", .home_score = "3" },
+        .{ .period = "Q2", .text = "Second score", .away_score = "7", .home_score = "3" },
+    };
+    const route = router.parse("/nfl/123?plays=scoring&height=1").game;
+    for ([_]router.Format{ .text, .html }) |format| {
+        const body = try renderRoute(allocator, game, route, format, false, 0);
+        defer allocator.free(body);
+        try std.testing.expect(std.mem.find(u8, body, "Second score") != null);
+        try std.testing.expect(std.mem.find(u8, body, "First score") == null);
+        try std.testing.expect(std.mem.find(u8, body, "Pass incomplete") == null);
+        if (format == .html) try std.testing.expect(std.mem.find(u8, body, "?height=2&amp;format=html&amp;plays=scoring") != null);
+    }
+    const normal = try renderRoute(allocator, game, router.parse("/nfl/123").game, .html, false, 0);
+    defer allocator.free(normal);
+    try std.testing.expect(std.mem.find(u8, normal, "Pass incomplete") != null);
+    try std.testing.expect(std.mem.find(u8, normal, "?plays=scoring") != null);
+}
+
 test "detail plays prefer over scoring with height trailer" {
     const arena = std.testing.allocator;
     const cols: usize = 52;
@@ -2471,7 +2607,8 @@ test "detail injuries render headed section and skip when absent" {
     const body = try renderText(arena, game, false, null, null);
     defer arena.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "Injuries") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "Sam Darnold Doubtful") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "Doubtful (Hip)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "SEA Sam Darnold  ") != null);
     try expectNoAnsiAndFit(body, cols);
     const page = try detailHtml(arena, game, null, null);
     defer arena.free(page);
@@ -2479,7 +2616,8 @@ test "detail injuries render headed section and skip when absent" {
     const seen = try vd.expectVisibleParity(arena, page);
     defer arena.free(seen);
     try std.testing.expect(std.mem.indexOf(u8, seen, "Injuries") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen, "Sam Darnold Doubtful") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen, "Doubtful (Hip)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen, "SEA Sam Darnold  ") != null);
     try expectNoAnsiAndFit(seen, cols);
     const bare = try renderText(arena, testDetail(), false, null, null);
     defer arena.free(bare);

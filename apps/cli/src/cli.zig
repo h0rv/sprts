@@ -93,7 +93,7 @@ pub fn printUsage(w: *std.Io.Writer) !void {
         \\  --tui         Interactive scoreboard (default when stdout is a TTY)
         \\  --help, -h    Print this help
         \\
-        \\Keys: j/down move · k/up move · h/left prev day · l/right next day · enter open · s standings · r refresh · / filter · a auto · ? help · b back · q quit
+        \\Keys: j/down move · k/up move · h/left prev day · l/right next day · enter open · s standings · r refresh · c changes · / filter · a auto · ? help · b back · q quit
         \\
     );
 }

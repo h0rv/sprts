@@ -36,6 +36,87 @@ pub const DetailSituation = struct {
     };
 };
 
+pub const FootballSituation = struct {
+    /// Team with the ball, not necessarily the team named in `ball_on`.
+    possession: ?[]const u8 = null,
+    down: ?i64 = null,
+    distance: ?i64 = null,
+    /// Provider's label without the ball spot, e.g. "2nd & Goal".
+    down_distance: ?[]const u8 = null,
+    /// Provider's explicit spot, e.g. "KC 18" or "50".
+    ball_on: ?[]const u8 = null,
+    is_red_zone: ?bool = null,
+
+    pub const jsonschema = .{ .name = "FootballSituation" };
+};
+
+/// Compose the same ASCII row for terminal and browser output. The caller
+/// owns the result; null means there is no displayable data.
+pub fn formatFootballSituation(allocator: std.mem.Allocator, situation: FootballSituation) !?[]u8 {
+    const possession = printable(situation.possession);
+    const down_distance = printable(situation.down_distance);
+    const ball_on = printable(situation.ball_on);
+    if (possession == null and down_distance == null and ball_on == null) return null;
+    return try allocator.print("{s}{s}{s}{s}{s}{s}{s}", .{
+        possession orelse "",
+        if (possession != null) " ball" else "",
+        if (possession != null and (down_distance != null or ball_on != null)) " | " else "",
+        down_distance orelse "",
+        if (ball_on != null) (if (down_distance != null) " at " else "Ball on ") else "",
+        ball_on orelse "",
+        if (situation.is_red_zone == true) " | RED ZONE" else "",
+    });
+}
+
+/// Place the ball on an ASCII strip with away territory on the left. This
+/// shows territory, not the direction of play. The companion situation row
+/// carries the exact spot; this strip rounds to one cell per five yards.
+/// The caller owns the result; null means the spot or sides are unknown.
+pub fn formatFootballField(allocator: std.mem.Allocator, situation: FootballSituation, away_abbr: []const u8, home_abbr: []const u8) !?[]u8 {
+    const away = printable(away_abbr) orelse return null;
+    const home = printable(home_abbr) orelse return null;
+    if (std.ascii.eqlIgnoreCase(away, home)) return null;
+    const spot = printable(situation.ball_on) orelse return null;
+    const cell: usize = if (std.mem.eql(u8, spot, "50")) 10 else blk: {
+        const delim = std.mem.lastIndexOfScalar(u8, spot, ' ') orelse return null;
+        const team = std.mem.trimEnd(u8, spot[0..delim], " ");
+        const number = spot[delim + 1 ..];
+        for (number) |byte| if (!std.ascii.isDigit(byte)) return null;
+        const yard = std.fmt.parseInt(u8, number, 10) catch return null;
+        if (yard < 1 or yard > 50) return null;
+        const is_away = std.ascii.eqlIgnoreCase(team, away);
+        if (!is_away and !std.ascii.eqlIgnoreCase(team, home)) return null;
+        if (yard == 50) break :blk 10;
+        // Keep between-tick spots on their own side of midfield and
+        // between goal lines, even when they round to the boundary.
+        const from_goal = std.math.clamp((yard + 2) / 5, 1, 9);
+        break :blk if (is_away) from_goal else 20 - from_goal;
+    };
+    var strip = "|----:----|----:----|".*;
+    strip[cell] = 'o';
+    return try allocator.print("{s} [{s}] {s}", .{ away, &strip, home });
+}
+
+/// As above, but look up the sides from normalized game participants.
+pub fn formatFootballFieldForParticipants(allocator: std.mem.Allocator, situation: FootballSituation, participants: []const DetailParticipant) !?[]u8 {
+    if (participants.len != 2) return null;
+    var away: ?[]const u8 = null;
+    var home: ?[]const u8 = null;
+    for (participants) |side| {
+        const location = side.home_away orelse continue;
+        if (std.mem.eql(u8, location, "away")) away = side.abbreviation;
+        if (std.mem.eql(u8, location, "home")) home = side.abbreviation;
+    }
+    return formatFootballField(allocator, situation, away orelse return null, home orelse return null);
+}
+
+fn printable(text: ?[]const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text orelse return null, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    for (trimmed) |byte| if (byte < ' ' or byte > '~') return null;
+    return trimmed;
+}
+
 pub const DetailDecision = struct {
     outcome: []const u8,
     name: []const u8,
@@ -132,6 +213,7 @@ pub const DetailGame = struct {
     network: ?[]const u8 = null,
     participants: []const DetailParticipant,
     situation: ?DetailSituation = null,
+    football_situation: ?FootballSituation = null,
     decisions: []const DetailDecision = &.{},
     scoring_plays: []const DetailScoringPlay = &.{},
     /// Full play-by-play: every feed play (scoring or not) with
@@ -170,6 +252,7 @@ pub const DetailGame = struct {
             .attendance = .{ .description = "Ticketed attendance when the provider supplies it." },
             .series = .{ .description = "Series summary supplied by the provider; absent when not derivable." },
             .network = .{ .description = "TV broadcaster when the provider supplies one." },
+            .football_situation = .{ .description = "Live American football position. Possession is the team with the ball; ball_on is the provider's spot label (such as KC 18 or 50). They need not name the same team." },
             .leaders = .{ .description = "Short statistical leader strings, e.g. team totals and top performers." },
             .plays = .{ .description = "Full play-by-play with period/clock text when the provider supplies plays; empty otherwise." },
             .pitches = .{ .description = "Compact pitch-sequence lines for the live area when the provider supplies pitch detail; empty otherwise." },
@@ -185,6 +268,7 @@ test "detail structs carry jsonschema names" {
     try std.testing.expectEqualStrings("LineScore", DetailLineScore.jsonschema.name);
     try std.testing.expectEqualStrings("Participant", DetailParticipant.jsonschema.name);
     try std.testing.expectEqualStrings("DetailSituation", DetailSituation.jsonschema.name);
+    try std.testing.expectEqualStrings("FootballSituation", FootballSituation.jsonschema.name);
     try std.testing.expectEqualStrings("DetailDecision", DetailDecision.jsonschema.name);
     try std.testing.expectEqualStrings("DetailScoringPlay", DetailScoringPlay.jsonschema.name);
     try std.testing.expectEqualStrings("DetailPlay", DetailPlay.jsonschema.name);
@@ -207,6 +291,7 @@ test "game detail defaults to empty collections" {
     try std.testing.expect(game_detail.venue == null);
     try std.testing.expect(game_detail.network == null);
     try std.testing.expect(game_detail.situation == null);
+    try std.testing.expect(game_detail.football_situation == null);
     try std.testing.expectEqual(@as(usize, 0), game_detail.decisions.len);
     try std.testing.expectEqual(@as(usize, 0), game_detail.scoring_plays.len);
     try std.testing.expectEqual(@as(usize, 0), game_detail.plays.len);
@@ -263,7 +348,48 @@ test "detail plays and pitches default empty and round-trip additively" {
     );
     try std.testing.expectEqual(@as(usize, 0), legacy.plays.len);
     try std.testing.expectEqual(@as(usize, 0), legacy.pitches.len);
+    try std.testing.expect(legacy.football_situation == null);
     // Lineup entries carry the new homeruns column defaulted empty.
     const entry: DetailLineupEntry = .{ .order = 1, .position = "CF", .name = "Test", .hitting = "2-4" };
     try std.testing.expectEqualStrings("", entry.homeruns);
+}
+
+test "football situation renders only known ASCII fields" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { situation: FootballSituation, expected: []const u8 }{
+        .{
+            .situation = .{ .possession = "PHI", .down_distance = "1st & Goal", .ball_on = "KC 1", .is_red_zone = true },
+            .expected = "PHI ball | 1st & Goal at KC 1 | RED ZONE",
+        },
+        .{ .situation = .{ .down_distance = "4th & 2", .ball_on = "50" }, .expected = "4th & 2 at 50" },
+        .{ .situation = .{ .ball_on = "KC 12" }, .expected = "Ball on KC 12" },
+        .{ .situation = .{ .possession = "PHI", .ball_on = "KC 12" }, .expected = "PHI ball | Ball on KC 12" },
+        .{ .situation = .{ .possession = "PHI", .ball_on = "\x1b[31m" }, .expected = "PHI ball" },
+    };
+    for (cases) |case| {
+        const actual = (try formatFootballSituation(allocator, case.situation)) orelse return error.TestExpectedEqual;
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(case.expected, actual);
+    }
+    try std.testing.expect(try formatFootballSituation(allocator, .{ .down = 1, .distance = 4 }) == null);
+}
+
+test "football field marks the explicit territory independent of possession" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { spot: []const u8, expected: []const u8 }{
+        .{ .spot = "PHI 1", .expected = "PHI [|o---:----|----:----|] KC" },
+        .{ .spot = "PHI 49", .expected = "PHI [|----:---o|----:----|] KC" },
+        .{ .spot = "50", .expected = "PHI [|----:----o----:----|] KC" },
+        .{ .spot = "KC 50", .expected = "PHI [|----:----o----:----|] KC" },
+        .{ .spot = "KC 49", .expected = "PHI [|----:----|o---:----|] KC" },
+        .{ .spot = "KC 1", .expected = "PHI [|----:----|----:---o|] KC" },
+    };
+    for (cases) |case| {
+        const field = (try formatFootballField(allocator, .{ .possession = "PHI", .ball_on = case.spot }, "PHI", "KC")) orelse return error.TestExpectedEqual;
+        defer allocator.free(field);
+        try std.testing.expectEqualStrings(case.expected, field);
+    }
+    for ([_]?[]const u8{ null, "22", "DAL 18", "KC 0", "KC 75" }) |spot| {
+        try std.testing.expect(try formatFootballField(allocator, .{ .ball_on = spot }, "PHI", "KC") == null);
+    }
 }

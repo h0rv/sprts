@@ -15,6 +15,7 @@ pub const stream = @import("stream.zig");
 pub const digest = @import("digest.zig");
 pub const tour = @import("tour.zig");
 pub const fonts = @import("fonts.zig");
+pub const calendar = @import("calendar.zig");
 
 test {
     _ = provider;
@@ -34,4 +35,5 @@ test {
     _ = digest;
     _ = tour;
     _ = fonts;
+    _ = calendar;
 }

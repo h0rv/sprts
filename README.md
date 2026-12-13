@@ -18,7 +18,7 @@ curl -N 'https://sprts.horv.co/mlb?stream=sse'
 ## Interfaces
 
 * Web: open `https://sprts.horv.co/mlb` in a browser for the same scores with clickable links.
-* TUI: `sprts-tui` puts the scores in your terminal, with keys to move, change days, and open games.
+* TUI: `sprts-tui` puts the scores in your terminal. Press `c` to show only games whose score or status changed on the latest refresh. Live league pages in the browser have a Changes only button.
 * API: `/api/v1/mlb` returns the same board as JSON, and `/openapi.json` describes every route.
 * SSE: `?stream=sse` streams the text board for `curl -N`, and `/mlb/tour` plays that stream in a browser terminal.
 
@@ -70,9 +70,12 @@ docker run --rm -p 8080:8080 sprts
 
 * `/` and `/all`: every league today.
 * `/{league}`: one scoreboard, as in `/mlb`.
-* `/{league}/{id}`: one game, with linescore and plays.
-* `/{league}/{abbr}`: one team, as in `/mlb/phi`.
+* `/{league}/{id}`: one game, with period scores, plays and team stats. Live football shows field position when supplied. Basketball shows a lead chart when the scoring feed supports it.
+* `/{league}/{abbr}`: one team, as in `/mlb/phi`. Add `?view=schedule` for available games by month and a running record.
+* `/nfl/schedule`: the current NFL season by week and playoff round. Use `/nfl/2025/schedule` for a past season.
+* `/{league}/{id}?plays=scoring`: show scoring plays instead of every play in text or HTML. Add `&height=20` to see up to 20 plays.
 * `/{league}/standings`: the current table.
+* `/{league}/teams`: team names and abbreviations. Open a row to see the schedule. For JSON, use `/api/v1/{league}/teams`.
 * `/api/v1/...`: the same shapes as JSON.
 * `/openapi.json`, `/docs`, `/llms.txt`: spec, reference, and agent guide.
 * `/:help`: the full route and flag list, in the terminal too.

@@ -55,6 +55,7 @@ const tz = @import("tz.zig");
 const tour = @import("tour.zig");
 const vd = @import("view.zig");
 const fonts = @import("fonts.zig");
+const calendar = @import("calendar.zig");
 
 const default_base_url = "https://site.api.espn.com/apis/site/v2";
 
@@ -214,6 +215,7 @@ pub fn fetch(request: *workers.Request, env: *workers.Env, _: *workers.Context) 
             return staticResponse(body, contentType(format), null);
         },
         .all => |route| return serveAll(env, alloc, route, format, zone),
+        .nfl_schedule => |route| return serveNflSchedule(env, alloc, route, format),
         .scoreboard => |route| {
             // SSE trigger mirrors main.zig exactly: ?stream= query flag
             // (ScoreboardRoute.stream, filled from the query half by
@@ -250,6 +252,38 @@ pub fn fetch(request: *workers.Request, env: *workers.Env, _: *workers.Context) 
 /// remote switch.
 fn colorDefault(env: *workers.Env) !bool {
     return (try env.get("NO_COLOR")) == null;
+}
+
+/// Dedicated path: exact NFL weeks never probe or populate the daily
+/// rendered cache, even if a current board for that date is already warm.
+fn serveNflSchedule(env: *workers.Env, alloc: std.mem.Allocator, route: router.NflScheduleRoute, format: router.Format) !workers.Response {
+    var transport_state = WorkerTransport{};
+    const adapter = provider.EspnAdapter{
+        .allocator = alloc,
+        .io = workers.io(),
+        .base_url = (try env.get("SPRTS_ESPN_BASE_URL")) orelse default_base_url,
+        .transport = transport_state.asTransport(),
+        .clock = workerClock,
+    };
+    const body_result: anyerror![]u8 = switch (route) {
+        .season => |year| if (adapter.fetchNflCalendar(alloc, year)) |index|
+            calendar.seasonPage(alloc, index, format)
+        else |err| err,
+        .week => |week| if (adapter.fetchNflWeek(alloc, week.season, week.season_type, week.number)) |board|
+            calendar.weekPage(alloc, board, format)
+        else |err| err,
+    };
+    const body = body_result catch |err| {
+        const missing = err == error.NflScheduleNotFound;
+        if (!missing) workers.log("upstream ESPN NFL schedule fetch failed", .{});
+        const message = if (missing) "NFL schedule not found" else "NFL schedule is temporarily unavailable";
+        var response = try errorResponse(alloc, message, format, if (missing) .not_found else .bad_gateway);
+        response.setHeader("cache-control", edge.nfl_schedule_cache_control);
+        return response;
+    };
+    var response = staticResponse(body, contentType(format), null);
+    response.setHeader("cache-control", edge.nfl_schedule_cache_control);
+    return response;
 }
 
 fn serveBoard(
@@ -403,8 +437,9 @@ fn serveDetail(
     const oneline = router.gameOneLine(route, format);
     const tag_live = try variantTag(alloc, format, route.width, route.height, color, oneline, zone, true, true);
     const tag_final = try variantTag(alloc, format, route.width, route.height, color, oneline, zone, true, false);
-    const detail_live = try edge.detailKey(alloc, slug, route.id, tag_live);
-    const detail_final = try edge.detailKey(alloc, slug, route.id, tag_final);
+    const variant = if (route.scoring_only and format != .json and !oneline) try alloc.print("{s}/scoring", .{route.id}) else route.id;
+    const detail_live = try edge.detailKey(alloc, slug, variant, tag_live);
+    const detail_final = try edge.detailKey(alloc, slug, variant, tag_final);
     const fresh_live = try edge.detailFreshKey(alloc, detail_live, epoch_s, true);
     const fresh_final = try edge.detailFreshKey(alloc, detail_final, epoch_s, false);
     const stale_live = try edge.detailStaleKey(alloc, detail_live, epoch_s);
@@ -454,16 +489,7 @@ fn serveDetail(
         }
         return errorResponse(alloc, "scores are temporarily unavailable", format, .bad_gateway);
     };
-    // Text dispatch via the shared predicate (mirrors the native game arm):
-    // text + ?0 selects renderTextOneLine, every other combination keeps
-    // the full renderers (html/json ignore ?0 by team-route precedent).
-    const body = if (router.gameOneLine(route, format))
-        try detail_view.renderTextOneLine(alloc, game_detail, color, route.quiet)
-    else switch (format) {
-        .text => try detail_view.renderText(alloc, game_detail, color, route.width, route.height),
-        .html => try detail_view.detailHtmlMtime(alloc, game_detail, route.width, route.height, epoch_s),
-        .json => try detail_view.json(alloc, game_detail),
-    };
+    const body = try detail_view.renderRoute(alloc, game_detail, route, format, color, epoch_s);
 
     var resp = boardResponse(body, format, "miss");
 
@@ -1086,8 +1112,12 @@ fn serveTeam(
     // only (explicit ?date wins verbatim via tz.resolveDay either way).
     // The day joins the edge key: dated pages are different payloads.
     const day = try tz.resolveDay(alloc, route.date, epoch_s, .et);
-    const tag = try variantTag(alloc, format, route.width, route.height, color, format == .text and route.oneline, zone, route.art, false);
-    const key = try edge.teamKey(alloc, slug, abbr, day, tag);
+    const expanded = router.teamSchedule(route, format);
+    const tag = try variantTag(alloc, format, route.width, if (expanded) null else route.height, color, format == .text and route.oneline, zone, route.art, false);
+    // The edge cache stores rendered bodies; never serve an overview for
+    // the expanded schedule or vice versa. JSON keeps its existing key.
+    const team_tag = if (expanded) try alloc.print("{s}/schedule", .{tag}) else tag;
+    const key = try edge.teamKey(alloc, slug, abbr, day, team_tag);
     const fresh_key = try edge.teamFreshKey(alloc, key, epoch_s);
     const stale_key = try edge.teamStaleKey(alloc, key, epoch_s);
 
@@ -1123,14 +1153,7 @@ fn serveTeam(
         }
         return errorResponse(alloc, "scores are temporarily unavailable", format, .bad_gateway);
     };
-    const body = switch (format) {
-        .text => if (route.oneline)
-            try team_view.renderTextOneLine(alloc, view, color, route.quiet)
-        else
-            try team_view.renderTextArt(alloc, view, color, route.width, route.height, route.art),
-        .html => try team_view.teamHtmlArt(alloc, view, league.slug, route.width, route.height, route.art),
-        .json => try team_view.renderJson(alloc, view),
-    };
+    const body = try team_view.renderRoute(alloc, view, route, format, color);
 
     var resp = boardResponse(body, format, "miss");
 
@@ -1221,9 +1244,7 @@ fn serveStandings(
     return resp;
 }
 
-/// League team list through the edge cache. JSON-only like the native
-/// arm (no text table exists for a picker): every format serves the same
-/// JSON body. Edge scheme uses the dedicated 24h teams namespace (see
+/// Cache the rendered team directory separately by format (see
 /// `edge.teamsKey`): membership barely changes, so fresh serves 24h and
 /// stale covers 24h on upstream failure (else 502); errors never cached.
 fn serveTeams(
@@ -1238,7 +1259,7 @@ fn serveTeams(
 
     const epoch_s = epochSecondsNow();
     const slug = try core.cache.canonicalSlug(alloc, league.slug);
-    const key = try edge.teamsKey(alloc, slug);
+    const key = try edge.teamsKey(alloc, slug, @tagName(format));
     const fresh_key = try edge.teamsFreshKey(alloc, key, epoch_s);
     const stale_key = try edge.teamsStaleKey(alloc, key, epoch_s);
 
@@ -1271,9 +1292,9 @@ fn serveTeams(
         }
         return errorResponse(alloc, "scores are temporarily unavailable", format, .bad_gateway);
     };
-    const body = try render.teamsJson(alloc, list);
+    const body = try render.teamDirectory(alloc, list, format);
 
-    var resp = boardResponse(body, .json, "miss");
+    var resp = boardResponse(body, format, "miss");
 
     var for_fresh = resp.clone();
     cache.put(.{ .url = fresh_key }, &for_fresh);

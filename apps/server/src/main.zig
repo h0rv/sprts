@@ -267,6 +267,36 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             const extra = cacheHeaders(cache_state);
             try respond(request, body, format, .ok, &extra);
         },
+        .nfl_schedule => |schedule_route| {
+            // Neither schedule path reads or writes a daily/default week cache.
+            const start = std.Io.Clock.Timestamp.now(io, .awake);
+            const cal = server_app.calendar;
+            const body_result: anyerror![]u8 = switch (schedule_route) {
+                .season => |year| if (adapter.fetchNflCalendar(arena, year)) |index|
+                    cal.seasonPage(arena, index, format)
+                else |err| err,
+                .week => |week| if (adapter.fetchNflWeek(arena, week.season, week.season_type, week.number)) |board|
+                    cal.weekPage(arena, board, format)
+                else |err| err,
+            };
+            upstream_ms = elapsedMs(start, io);
+            cache_state = "n/a";
+            const headers_uncached: []const std.http.Header = &.{
+                .{ .name = "cache-control", .value = server_app.edge_cache.nfl_schedule_cache_control },
+                .{ .name = "vary", .value = "accept" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            };
+            const body = body_result catch |err| {
+                const missing = err == error.NflScheduleNotFound;
+                status = if (missing) .not_found else .bad_gateway;
+                if (!missing) std.log.warn("ESPN NFL schedule request failed: {t}", .{err});
+                const message = if (missing) "NFL schedule not found" else "NFL schedule is temporarily unavailable";
+                try respond(request, try server_app.render.errorBody(arena, message, format), format, status, headers_uncached);
+                return;
+            };
+            status = .ok;
+            try respond(request, body, format, .ok, headers_uncached);
+        },
         .all => |all_route| {
             status = .ok;
             const day = try server_app.tz.resolveDay(arena, all_route.date, now_s, zone);
@@ -319,16 +349,7 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             // so only fresh misses could stamp one — inconsistent. The
             // human address is one 302 away and emitted on every surface
             // (plus the additive JSON `slug`), which carries the signal.
-            // One-line fallback via the shared predicate: text + ?0 selects
-            // renderTextOneLine, every other combination keeps the full box
-            // (html/json ignore ?0 by team-route precedent).
-            const body = if (server_app.router.gameOneLine(game_route, format))
-                try server_app.detail_view.renderTextOneLine(arena, game_detail, game_route.color orelse color_default, game_route.quiet)
-            else switch (format) {
-                .text => try server_app.detail_view.renderText(arena, game_detail, game_route.color orelse color_default, game_route.width, game_route.height),
-                .html => try server_app.detail_view.detailHtmlMtime(arena, game_detail, game_route.width, game_route.height, now_s),
-                .json => try server_app.detail_view.json(arena, game_detail),
-            };
+            const body = try server_app.detail_view.renderRoute(arena, game_detail, game_route, format, game_route.color orelse color_default, now_s);
             const extra = cacheHeaders(cache_state);
             try respond(request, body, format, .ok, &extra);
         },
@@ -718,15 +739,7 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             upstream_ms = if (cached.outcome == .hit) 0 else elapsedMs(start, io);
             cache_state = @tagName(cached.outcome);
             status = .ok;
-            const view = cached.data.team;
-            const body = switch (format) {
-                .text => if (team_route.oneline)
-                    try server_app.team_view.renderTextOneLine(arena, view, team_route.color orelse color_default, team_route.quiet)
-                else
-                    try server_app.team_view.renderTextArt(arena, view, team_route.color orelse color_default, team_route.width, team_route.height, team_route.art),
-                .html => try server_app.team_view.teamHtmlArt(arena, view, league.slug, team_route.width, team_route.height, team_route.art),
-                .json => try server_app.team_view.renderJson(arena, view),
-            };
+            const body = try server_app.team_view.renderRoute(arena, cached.data.team, team_route, format, team_route.color orelse color_default);
             const extra = cacheHeaders(cache_state);
             try respond(request, body, format, .ok, &extra);
         },
@@ -815,9 +828,6 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             try request.respond(body, .{ .status = status, .extra_headers = font_headers[0..] });
         },
         .teams => |teams_route| {
-            // JSON-only endpoint (no text/HTML twin): the team list is a
-            // picker payload for JSON clients, and no text table exists
-            // for it — so the human path serves the same JSON body.
             const league = core.leagues.find(teams_route.league) orelse {
                 status = .not_found;
                 try respondError(arena, request, "unknown league; see /api/v1/leagues", format, .not_found);
@@ -837,9 +847,9 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             upstream_ms = if (cached.outcome == .hit) 0 else elapsedMs(start, io);
             cache_state = @tagName(cached.outcome);
             status = .ok;
-            const body = try server_app.render.teamsJson(arena, cached.data.teams);
+            const body = try server_app.render.teamDirectory(arena, cached.data.teams, format);
             const extra = cacheHeaders(cache_state);
-            try respond(request, body, .json, .ok, &extra);
+            try respond(request, body, format, .ok, &extra);
         },
     }
 }
@@ -884,6 +894,7 @@ fn routeLabel(arena: std.mem.Allocator, route: server_app.router.Route) ![]u8 {
         .not_found => arena.dupe(u8, "not_found"),
         .help => arena.dupe(u8, "help"),
         .scoreboard => |r| std.fmt.allocPrint(arena, "board/{s}/{s}", .{ r.league, r.date orelse "today" }),
+        .nfl_schedule => arena.dupe(u8, "nfl-schedule"),
         .all => |r| std.fmt.allocPrint(arena, "all/{s}", .{r.date orelse "today"}),
         .game => |r| std.fmt.allocPrint(arena, "detail/{s}/{s}", .{ r.league, r.id }),
         .team => |r| std.fmt.allocPrint(arena, "team/{s}/{s}/{s}", .{ r.league, r.abbr, r.date orelse "today" }),

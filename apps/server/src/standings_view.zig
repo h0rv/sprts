@@ -26,18 +26,21 @@ pub fn text(
     width: ?u16,
     height: ?u16,
 ) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writeBody(allocator, &out.writer, st, color, width, height, false);
+    return out.toOwnedSlice();
+}
+
+fn writeBody(allocator: std.mem.Allocator, w: *std.Io.Writer, st: standings.LeagueStandings, color: bool, width: ?u16, height: ?u16, comptime as_html: bool) !void {
     const cols: usize = @min(@max(width orelse 52, 52), 200);
     const budget: usize = height orelse std.math.maxInt(usize);
     const has_points = view.hasPoints(st);
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const w = &out.writer;
     {
         const heading = try std.fmt.allocPrint(allocator, "{s} standings  {s}", .{ st.league_name, st.season });
         defer allocator.free(heading);
-        try table.writeLine(w, heading, cols, "2", color);
+        try render.writeDirectoryHeading(w, allocator, heading, cols, color, as_html);
     }
-    try table.writeSeparator(w, cols);
     if (st.groups.len == 0) {
         try table.writeLine(w, "No standings available.", cols, null, color);
     }
@@ -49,7 +52,7 @@ pub fn text(
         if (shown >= budget) break;
         if (!first_group) try w.writeByte('\n');
         first_group = false;
-        try table.writeLine(w, group.name, cols, "2", color);
+        if (as_html) try render.writeHtmlLine(w, allocator, group.name, cols, "dim", null) else try table.writeLine(w, group.name, cols, "2", color);
         if (group.entries.len == 0) {
             try table.writeLine(w, "No entries.", cols, null, color);
             continue;
@@ -58,19 +61,22 @@ pub fn text(
         // here so the document rhythm (budget, blanks, trailer) is untouched.
         const rows = try view.entryRows(allocator, group.entries, cols, has_points);
         defer view.freeLines(allocator, rows);
-        for (rows) |row| {
+        for (rows, group.entries) |row, entry| {
             if (shown >= budget) break;
-            try w.writeAll(row);
-            try w.writeByte('\n');
+            if (as_html) {
+                try render.writeTeamLinkRow(w, allocator, st.league, entry.abbrev, row);
+            } else {
+                try w.writeAll(row);
+                try w.writeByte('\n');
+            }
             shown += 1;
         }
     }
     if (shown < total) {
         const more = try std.fmt.allocPrint(allocator, "+{d} more", .{total - shown});
         defer allocator.free(more);
-        try table.writeLine(w, more, cols, "2", color);
+        if (as_html) try render.writeFittedHtmlLine(w, more, "dim", "?format=html") else try table.writeLine(w, more, cols, "2", color);
     }
-    return out.toOwnedSlice();
 }
 
 /// HTML view: the same table as text (color off), never ANSI, inside
@@ -82,17 +88,16 @@ pub fn html(
     width: ?u16,
     height: ?u16,
 ) ![]u8 {
-    const body = try text(allocator, st, false, width, height);
-    defer allocator.free(body);
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     const title = try std.fmt.allocPrint(allocator, "{s} standings", .{st.league_name});
     defer allocator.free(title);
     try render.pageHead(w, title);
-    try render.writeEscapedBodyH1(w, body);
+    try writeBody(allocator, w, st, false, width, height, true);
     try w.writeAll("</pre><nav>");
     try w.print("<a href=\"/{s}\">scores</a>", .{st.league});
+    try w.print("<a href=\"/{s}/teams\">teams</a>", .{st.league});
     try w.print("<a href=\"/api/v1/{s}/standings\">json</a>", .{st.league});
     try render.closePageWithNav(w);
     return out.toOwnedSlice();

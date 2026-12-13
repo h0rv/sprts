@@ -4,6 +4,7 @@ const espn = @import("espn_client");
 const nflverse = @import("nflverse.zig");
 const edge_cache = @import("edge_cache.zig");
 const native_cache = @import("native_cache.zig");
+const calendar = @import("calendar.zig");
 
 pub const ClockFn = *const fn (io: std.Io) i64;
 
@@ -129,6 +130,27 @@ pub const EspnAdapter = struct {
         const season_int: ?i64 = if (season_type) |t| @intCast(t) else null;
         const url = try espn.buildScoreboardUrl(arena, self.base_url, endpoint.sport, endpoint.league, compact_day, week_int, season_int, null);
         return fetchUrl(self, arena, url);
+    }
+
+    /// Index only: the NFL scoreboard supplies the whole season calendar
+    /// alongside its games. Limit the unused event rows to one.
+    pub fn fetchNflCalendar(self: EspnAdapter, arena: std.mem.Allocator, season: ?u16) !calendar.Season {
+        const year = if (season) |value| try arena.print("{d:0>4}", .{value}) else null;
+        const base = try espn.buildScoreboardUrl(arena, self.base_url, "football", "nfl", year, null, null, null);
+        const url = try arena.print("{s}{c}limit=1", .{ base, if (year == null) @as(u8, '?') else @as(u8, '&') });
+        return calendar.parseSeason(arena, try fetchUrl(self, arena, url), season);
+    }
+
+    /// The four-digit `dates` value selects the NFL season, unlike a full
+    /// date, which conflicts with `week`. Never use the default week path
+    /// or its cache: ESPN must confirm the exact year, week and type first.
+    pub fn fetchNflWeek(self: EspnAdapter, arena: std.mem.Allocator, year: u16, season_type: u16, week: u16) !calendar.WeekBoard {
+        const dates = try arena.print("{d:0>4}", .{year});
+        const url = try espn.buildScoreboardUrl(arena, self.base_url, "football", "nfl", dates, week, season_type, null);
+        const body = try fetchUrl(self, arena, url);
+        const entry = try calendar.verifyWeek(arena, body, year, season_type, week);
+        const board = try parseAndNormalize(arena, core.leagues.find("nfl").?, entry.starts_at[0..10], body);
+        return .{ .year = year, .season_type = season_type, .week = entry, .games = board.games };
     }
 
     pub fn fetchDetail(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, game_id: []const u8) !core.detail.GameDetail {
@@ -294,7 +316,19 @@ const Competition = struct {
     geoBroadcasts: []const ScoreboardGeoBroadcast = &.{},
     venue: ?BoardVenue = null,
     leaders: ?[]const BoardLeaderCat = null,
+    situation: ?BoardFootballSituation = null,
 };
+
+const BoardFootballSituation = struct {
+    possession: std.json.Value = .null,
+    shortDownDistanceText: std.json.Value = .null,
+    downDistanceText: std.json.Value = .null,
+    possessionText: std.json.Value = .null,
+    down: std.json.Value = .null,
+    distance: std.json.Value = .null,
+    isRedZone: std.json.Value = .null,
+};
+
 /// ESPN competition venue: only `fullName` is surfaced (city + court
 /// details stay upstream). Absent on sparse payloads.
 const BoardVenue = struct {
@@ -628,7 +662,16 @@ fn buildBoardGame(
     });
 }
 
+const FootballBoardLookup = struct {
+    game_id: []const u8,
+    situation: ?core.detail.FootballSituation = null,
+};
+
 pub fn parseAndNormalize(arena: std.mem.Allocator, league: *const core.leagues.League, day: []const u8, body: []const u8) !core.domain.Scoreboard {
+    return normalizeBoard(arena, league, day, body, null);
+}
+
+fn normalizeBoard(arena: std.mem.Allocator, league: *const core.leagues.League, day: []const u8, body: []const u8, football: ?*FootballBoardLookup) !core.domain.Scoreboard {
     const response = try std.json.parseFromSliceLeaky(ScoreboardResponse, arena, body, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
@@ -638,6 +681,11 @@ pub fn parseAndNormalize(arena: std.mem.Allocator, league: *const core.leagues.L
         for (event.competitions, 0..) |competition, competition_index| {
             const game_id = if (competition.id.len > 0) competition.id else if (competition_index == 0) event.id else try std.fmt.allocPrint(arena, "{s}-{d}", .{ event.id, competition_index });
             if (try buildBoardGame(arena, event, competition, day, game_id, false)) |game| {
+                if (football) |lookup| {
+                    if (std.mem.eql(u8, game.id, lookup.game_id) and std.mem.eql(u8, game.state, "in")) {
+                        lookup.situation = footballSituation(competition.situation, game.participants);
+                    }
+                }
                 try games.append(arena, game);
             }
         }
@@ -771,12 +819,14 @@ test "game network skips ticket vendors and blank entries" {
 
 const FakeTransportState = struct {
     seen_url: ?[]const u8 = null,
+    calls: usize = 0,
     body: []const u8,
     status: std.http.Status = .ok,
 
     fn dispatch(ptr: *anyopaque, arena: std.mem.Allocator, url: []const u8, extra_headers: []const std.http.Header) anyerror!espn.FetchResult {
         _ = extra_headers;
         const self: *FakeTransportState = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
         self.seen_url = try arena.dupe(u8, url);
         return .{ .status = self.status, .body = try arena.dupe(u8, self.body) };
     }
@@ -788,6 +838,41 @@ const FakeTransportState = struct {
 
 fn fakeClock(_: std.Io) i64 {
     return 1788739200; // 2026-09-07T00:00:00Z
+}
+
+test "NFL season and exact playoff week each make one request" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake = FakeTransportState{ .body = @embedFile("fixtures/nfl_calendar_week.json") };
+    const adapter = EspnAdapter{
+        .allocator = arena,
+        .io = std.testing.io,
+        .base_url = "https://example.test",
+        .transport = fake.asTransport(),
+    };
+    const current = try adapter.fetchNflCalendar(arena, null);
+    try std.testing.expectEqual(@as(u16, 2025), current.year);
+    try std.testing.expectEqualStrings("https://example.test/sports/football/nfl/scoreboard?limit=1", fake.seen_url.?);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    _ = try adapter.fetchNflCalendar(arena, 2025);
+    try std.testing.expectEqualStrings("https://example.test/sports/football/nfl/scoreboard?dates=2025&limit=1", fake.seen_url.?);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+
+    const board = try adapter.fetchNflWeek(arena, 2025, 3, 1);
+    try std.testing.expectEqualStrings("https://example.test/sports/football/nfl/scoreboard?dates=2025&week=1&seasontype=3", fake.seen_url.?);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(@as(usize, 1), board.games.len);
+    try std.testing.expectEqualStrings("2026-01-10T21:30Z", board.games[0].starts_at);
+    const text = try calendar.weekPage(arena, board, .text);
+    try std.testing.expect(std.mem.find(u8, text, "01-10  LAR 34 at CAR 31  Final  /nfl/401772979") != null);
+    const html = try calendar.weekPage(arena, board, .html);
+    try std.testing.expect(std.mem.find(u8, html, "<span class=\"link-row\"><a href=\"/nfl/401772979\">01-10  LAR 34 at CAR 31  Final</a></span>") != null);
+
+    // No retry with the default/current week when ESPN returns the wrong season.
+    try std.testing.expectError(error.NflScheduleNotFound, adapter.fetchNflWeek(arena, 2024, 3, 1));
+    try std.testing.expectEqual(@as(usize, 4), fake.calls);
 }
 
 test "EspnAdapter accepts injected transport and clock" {
@@ -1607,6 +1692,7 @@ const SummaryVenue = struct {
 };
 
 const SummarySeries = struct {
+    type: []const u8 = "",
     summary: []const u8 = "",
     completed: bool = false,
     totalCompetitions: i64 = 0,
@@ -1680,7 +1766,7 @@ fn fetchUrl(self: EspnAdapter, arena: std.mem.Allocator, url: []const u8) ![]con
         body = result.body;
     }
     if (status != .ok) {
-        const code = @intFromEnum(status);
+        const code = @backingInt(status);
         std.log.warn("ESPN returned HTTP {d}", .{code});
         if (code >= 400 and code < 500) return error.UpstreamClientError;
         return error.UpstreamResponse;
@@ -1785,16 +1871,27 @@ fn deriveSituation(
 /// Playoff (`header.competitions[].series`) wording keeps the historical
 /// shape ("X leads W-L", anything else verbatim). Either source is
 /// suppressed when it is not a series at all (one or zero total games:
-/// "game 1 of 1"), yielding null. Prefers top-level seasonseries, falls
-/// back to the header competition series.
+/// "game 1 of 1"), yielding null. A playoff series containing this game
+/// takes precedence over prior regular season meetings.
 fn summarySeries(arena: std.mem.Allocator, response: SummaryResponse, game_id: []const u8) !?[]const u8 {
     const seasonseries: []const SummarySeries = response.seasonseries orelse &.{};
     const comp_series: []const SummarySeries = if (response.header) |header|
         (if (header.competitions.len > 0) (header.competitions[0].series orelse &.{}) else &.{})
     else
         &.{};
-    const from_season: bool = seasonseries.len > 0 and seasonseries[0].summary.len > 0;
-    const source: ?SummarySeries = if (from_season)
+    const playoff: ?SummarySeries = blk: {
+        for (comp_series) |candidate| {
+            if (!std.mem.eql(u8, candidate.type, "playoff") or candidate.summary.len == 0) continue;
+            for (candidate.events) |event| {
+                if (std.mem.eql(u8, event.id, game_id)) break :blk candidate;
+            }
+        }
+        break :blk null;
+    };
+    const from_season: bool = playoff == null and seasonseries.len > 0 and seasonseries[0].summary.len > 0;
+    const source: ?SummarySeries = if (playoff) |series|
+        series
+    else if (from_season)
         seasonseries[0]
     else if (comp_series.len > 0 and comp_series[0].summary.len > 0)
         comp_series[0]
@@ -2355,6 +2452,84 @@ fn humanizeStatKey(arena: std.mem.Allocator, key: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
+fn situationLabel(value: std.json.Value) ?[]const u8 {
+    const text = switch (value) {
+        .string => |s| std.mem.trim(u8, s, " \t\r\n"),
+        else => return null,
+    };
+    return if (text.len > 0) text else null;
+}
+
+fn footballSituation(raw: ?BoardFootballSituation, participants: []const core.domain.Participant) ?core.detail.FootballSituation {
+    const live = raw orelse return null;
+    // ESPN uses out-of-range downs when there is no current scrimmage down
+    // (e.g. a kickoff). Don't present that as a live drive.
+    const down = switch (live.down) {
+        .integer => |value| if (value >= 1 and value <= 4) value else return null,
+        else => null,
+    };
+    const distance = switch (live.distance) {
+        .integer => |value| if (value > 0) value else null,
+        else => null,
+    };
+    var id_buf: [20]u8 = undefined;
+    const possession_id = switch (live.possession) {
+        .string => |id| id,
+        .integer => |id| std.fmt.bufPrint(&id_buf, "{d}", .{id}) catch unreachable,
+        else => "",
+    };
+    var possession: ?[]const u8 = null;
+    if (possession_id.len > 0) for (participants) |side| {
+        if (side.abbreviation.len > 0 and std.mem.eql(u8, side.id, possession_id)) {
+            possession = side.abbreviation;
+            break;
+        }
+    };
+
+    // Only ESPN's explicit spot label identifies the correct side of the
+    // field. In the captured college fixture, yardLine=75 is "UAPB 25"
+    // even though UAPB has the ball. Never orient a raw coordinate by possession.
+    const long = situationLabel(live.downDistanceText) orelse "";
+    const at = std.mem.find(u8, long, " at ");
+    const ball_on = situationLabel(live.possessionText) orelse if (at) |i| situationLabel(.{ .string = long[i + " at ".len ..] }) else null;
+    const down_distance = situationLabel(live.shortDownDistanceText) orelse situationLabel(.{ .string = long[0 .. at orelse long.len] });
+    if (possession == null and down_distance == null and ball_on == null) return null;
+    return .{
+        .possession = possession,
+        .down = down,
+        .distance = distance,
+        .down_distance = down_distance,
+        .ball_on = ball_on,
+        .is_red_zone = switch (live.isRedZone) {
+            .bool => |value| value,
+            else => null,
+        },
+    };
+}
+
+const BoardGameHit = struct {
+    game: core.domain.Game,
+    day: []const u8,
+    football_situation: ?core.detail.FootballSituation,
+};
+
+fn findBoardGameOnDay(
+    self: EspnAdapter,
+    arena: std.mem.Allocator,
+    league: *const core.leagues.League,
+    game_id: []const u8,
+    day: []const u8,
+    football: bool,
+) !?BoardGameHit {
+    const body = try self.fetchWeekBody(arena, league, day, null, null);
+    var lookup = FootballBoardLookup{ .game_id = game_id };
+    const board = try normalizeBoard(arena, league, day, body, if (football) &lookup else null);
+    for (board.games) |game| {
+        if (std.mem.eql(u8, game.id, game_id)) return .{ .game = game, .day = day, .football_situation = lookup.situation };
+    }
+    return null;
+}
+
 /// Board lookup for one game id: the UTC-date board first (existing
 /// behavior — ESPN answers dateless summary lookups against it), then the
 /// Eastern-day board derived from the summary timestamp. Evening games in
@@ -2369,19 +2544,13 @@ fn findBoardGame(
     game_id: []const u8,
     utc_day: []const u8,
     timestamp: []const u8,
-) !?struct { game: core.domain.Game, day: []const u8 } {
-    const board = try self.fetch(arena, league, utc_day);
-    for (board.games) |game| {
-        if (std.mem.eql(u8, game.id, game_id)) return .{ .game = game, .day = utc_day };
-    }
+    football: bool,
+) !?BoardGameHit {
+    if (try findBoardGameOnDay(self, arena, league, game_id, utc_day, football)) |hit| return hit;
     const epoch = core.date.parseTimestampUTC(timestamp) orelse return null;
     const et_day = try core.date.todayInTz(arena, epoch, core.date.etOffsetMinutes(epoch));
     if (std.mem.eql(u8, et_day, utc_day)) return null;
-    const et_board = try self.fetch(arena, league, et_day);
-    for (et_board.games) |game| {
-        if (std.mem.eql(u8, game.id, game_id)) return .{ .game = game, .day = et_day };
-    }
-    return null;
+    return findBoardGameOnDay(self, arena, league, game_id, et_day, football);
 }
 
 /// Board-built detail for summary-4xx leagues (tennis-style: ESPN has no
@@ -2471,7 +2640,7 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
     // links rendered from them — run on Eastern days, so fall back to the
     // ET-day board before calling the id unknown (an 8:20 PM ET kickoff is
     // dated next-day UTC). Truly unknown ids miss both boards and still 404.
-    const hit = try findBoardGame(self, arena, league, game_id, day, competition.date) orelse
+    const hit = try findBoardGame(self, arena, league, game_id, day, competition.date, std.mem.eql(u8, endpoint.sport, "football")) orelse
         return error.GameNotFound;
     const game = hit.game;
 
@@ -2506,7 +2675,7 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
             .id = participant.id,
             .name = participant.name,
             .abbreviation = participant.abbreviation,
-            .score = participant.score,
+            .score = if (std.mem.eql(u8, game.state, "pre")) "" else participant.score,
             .winner = participant.winner,
             .home_away = participant.home_away,
             .lines = try lines.toOwnedSlice(arena),
@@ -2704,6 +2873,7 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
         .network = game.network,
         .participants = try participants.toOwnedSlice(arena),
         .situation = situation,
+        .football_situation = hit.football_situation,
         .decisions = try decisions.toOwnedSlice(arena),
         .scoring_plays = try scoring_plays.toOwnedSlice(arena),
         .plays = try all_plays.toOwnedSlice(arena),
@@ -2789,6 +2959,90 @@ const detail_board_fixture =
 const detail_summary_fixture =
     \\{"header":{"competitions":[{"id":"401816828","date":"2026-09-06T17:10Z","status":{"type":{"state":"post","shortDetail":"Final","description":"Final"},"featuredAthletes":[{"name":"winningPitcher","athlete":{"displayName":"Dylan Lee","fullName":"Dylan Lee"}},{"name":"losingPitcher","athlete":{"displayName":"Jhoan Duran","fullName":"Jhoan Duran"}},{"name":"savingPitcher","athlete":{"displayName":"Raisel Iglesias","fullName":"Raisel Iglesias"}}]},"competitors":[{"id":"22","homeAway":"home","winner":false,"score":4,"hits":7,"errors":0,"team":{"id":"22","displayName":"Philadelphia Phillies","abbreviation":"PHI"},"linescores":[{"displayValue":"2"},{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"2"},{"displayValue":"0"},{"displayValue":"0"}],"record":[{"type":"total","summary":"80-63"}],"probables":[{"athlete":{"displayName":"Aaron Nola","fullName":"Aaron Nola"}}]},{"id":"15","homeAway":"away","winner":true,"score":5,"hits":10,"errors":1,"team":{"id":"15","displayName":"Atlanta Braves","abbreviation":"ATL"},"linescores":[{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"0"},{"displayValue":"1"},{"displayValue":"0"},{"displayValue":"3"},{"displayValue":"1"}],"record":[{"type":"total","summary":"85-58"}],"probables":[{"athlete":{"displayName":"Tyler Mahle","fullName":"Tyler Mahle"}}]}]}]},"plays":[{"text":"Arraez hit sacrifice fly to center, Schwarber scored.","scoringPlay":true,"awayScore":0,"homeScore":1,"period":{"displayValue":"1st Inning"}},{"text":"Bohm doubled to left, Turner scored.","scoringPlay":true,"awayScore":0,"homeScore":2,"period":{"displayValue":"1st Inning"}},{"text":"Acuña Jr. hit sacrifice fly to right, Yastrzemski scored.","scoringPlay":true,"awayScore":1,"homeScore":2,"period":{"displayValue":"6th Inning"}},{"text":"Hill homered to left (388 feet).","scoringPlay":true,"awayScore":1,"homeScore":3,"period":{"displayValue":"7th Inning"}},{"text":"Schwarber homered to right (371 feet).","scoringPlay":true,"awayScore":1,"homeScore":4,"period":{"displayValue":"7th Inning"}},{"text":"Acuña Jr. homered to left center (414 feet), Yastrzemski scored and Baldwin scored.","scoringPlay":true,"awayScore":4,"homeScore":4,"period":{"displayValue":"8th Inning"}},{"text":"Riley tripled to center, Albies scored.","scoringPlay":true,"awayScore":5,"homeScore":4,"period":{"displayValue":"9th Inning"}},{"text":"Pitch 1 : Ball 1","scoringPlay":false,"awayScore":5,"homeScore":4,"period":{"displayValue":"9th Inning"}}],"boxscore":{"players":[{"team":{"id":"15","abbreviation":"ATL"},"statistics":[{"names":["H-AB","AB","R"],"totals":["10-35","35","5"],"athletes":[{"athlete":{"id":"4810190","displayName":"Drake Baldwin","fullName":"Drake Baldwin"},"stats":["2-4","4","1"]}]}]},{"team":{"id":"22","abbreviation":"PHI"},"statistics":[{"names":["H-AB","AB","R"],"totals":["7-32","32","4"],"athletes":[{"athlete":{"id":"1","displayName":"Kyle Schwarber","fullName":"Kyle Schwarber"},"stats":["2-4","4","2"]}]}]}]},"gameInfo":{"attendance":42793,"venue":{"fullName":"Citizens Bank Park"}},"seasonseries":[{"summary":"ATL leads series 2-1","completed":false,"totalCompetitions":4,"events":[{"id":"401816798"},{"id":"401816813"},{"id":"401816828"},{"id":"401816843"}]}]}
 ;
+
+// Trimmed from the ESPN Site API live capture (2026-09-03, game 401856663):
+// https://github.com/WallyMagill/gameday/blob/main/fixtures/live/cfb_scoreboard_live.json
+const detail_cfb_live_board =
+    \\{"events":[{"id":"401856663","date":"2026-09-04T00:00Z","competitions":[{
+    \\  "id":"401856663","date":"2026-09-04T00:00Z","status":{"type":{"state":"in","shortDetail":"3:30 - 2nd"}},
+    \\  "competitors":[
+    \\    {"id":"142","homeAway":"home","score":"37","team":{"id":"142","abbreviation":"MIZ","displayName":"Missouri Tigers"}},
+    \\    {"id":"2029","homeAway":"away","score":"0","team":{"id":"2029","abbreviation":"UAPB","displayName":"Arkansas-Pine Bluff Golden Lions"}}
+    \\  ],
+    \\  "situation":{"down":3,"yardLine":75,"distance":10,"downDistanceText":"3rd & 10 at UAPB 25",
+    \\    "shortDownDistanceText":"3rd & 10","possessionText":"UAPB 25","isRedZone":false,"possession":"2029"}
+    \\}]}]}
+;
+
+test "fetchDetail uses the live football spot from its existing Eastern day scoreboard" {
+    var fake = DetailFake{
+        .summary_body =
+        \\{"header":{"competitions":[{"id":"401856663","date":"2026-09-04T00:00Z"}]}}
+        ,
+        .board_body = "{}",
+        .board_alt_body = detail_cfb_live_board,
+        .board_alt_dates = "20260903",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const league = core.leagues.find("ncaaf").?;
+    const game = try detailAdapter(&fake).fetchDetail(arena, league, "401856663");
+    try std.testing.expectEqual(@as(usize, 1), fake.summary_calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.board_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.sched_calls);
+    try std.testing.expectEqualStrings("2026-09-03", game.date);
+    try std.testing.expectEqualStrings("miz-uapb", game.slug);
+    try std.testing.expect(game.situation == null);
+    const football = game.football_situation orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("UAPB", football.possession.?);
+    try std.testing.expectEqual(@as(?i64, 3), football.down);
+    try std.testing.expectEqual(@as(?i64, 10), football.distance);
+    try std.testing.expectEqualStrings("3rd & 10", football.down_distance.?);
+    try std.testing.expectEqualStrings("UAPB 25", football.ball_on.?);
+    try std.testing.expectEqual(@as(?bool, false), football.is_red_zone);
+
+    for ([_][]const u8{ "pre", "post" }) |state| {
+        fake.board_alt_body = try std.mem.replaceOwned(u8, arena, detail_cfb_live_board, "\"in\"", try arena.print("\"{s}\"", .{state}));
+        const not_live = try detailAdapter(&fake).fetchDetail(arena, league, "401856663");
+        try std.testing.expectEqualStrings(state, not_live.state);
+        try std.testing.expect(not_live.football_situation == null);
+    }
+}
+
+test "football situation keeps goal and midfield text without guessing possession or field side" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const participants: []const core.domain.Participant = &.{
+        .{ .id = "21", .name = "Eagles", .abbreviation = "PHI", .score = "", .winner = false, .home_away = "away" },
+        .{ .id = "12", .name = "Chiefs", .abbreviation = "KC", .score = "", .winner = false, .home_away = "home" },
+    };
+    // Same spot label as ESPN NFL summary 401671889, with Site scoreboard
+    // fields. Reduced to the long label to exercise the feed fallback.
+    const goal = try std.json.parseFromSliceLeaky(
+        BoardFootballSituation,
+        arena,
+        "{\"possession\":21,\"down\":1,\"distance\":1,\"downDistanceText\":\"1st & Goal at KC 1\",\"isRedZone\":true}",
+        .{},
+    );
+    const red_zone = footballSituation(goal, participants) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("PHI", red_zone.possession.?);
+    try std.testing.expectEqualStrings("1st & Goal", red_zone.down_distance.?);
+    try std.testing.expectEqualStrings("KC 1", red_zone.ball_on.?);
+    try std.testing.expectEqual(@as(?bool, true), red_zone.is_red_zone);
+    const midfield = footballSituation(.{
+        .possession = .{ .string = "unknown" },
+        .possessionText = .{ .string = "50" },
+        .downDistanceText = .{ .string = "4th & 2 at 50" },
+    }, participants) orelse return error.TestExpectedEqual;
+    try std.testing.expect(midfield.possession == null);
+    try std.testing.expectEqualStrings("50", midfield.ball_on.?);
+    const no_spot = try std.json.parseFromSliceLeaky(BoardFootballSituation, arena, "{\"possession\":\"21\",\"yardLine\":75}", .{ .ignore_unknown_fields = true });
+    try std.testing.expect(footballSituation(no_spot, participants).?.ball_on == null);
+    try std.testing.expect(footballSituation(.{}, participants) == null);
+    try std.testing.expect(footballSituation(.{ .down = .{ .integer = 0 }, .possession = .{ .string = "21" } }, participants) == null);
+}
 
 test "fetchDetail enriches the board row with summary fields" {
     var fake = DetailFake{ .summary_body = detail_summary_fixture, .board_body = detail_board_fixture };
@@ -2880,6 +3134,7 @@ test "fetchDetail finds evening games on the ET-day board" {
     try std.testing.expectEqualStrings("NE", detail.participants[0].abbreviation);
     try std.testing.expectEqualStrings("SEA", detail.participants[1].abbreviation);
     try std.testing.expectEqualStrings("0-0", detail.participants[1].record.?);
+    for (detail.participants) |team| try std.testing.expectEqualStrings("", team.score);
     try std.testing.expectEqual(@as(usize, 0), detail.scoring_plays.len);
     _ = try std.unicode.Utf8View.init(detail.status);
 }
@@ -4495,6 +4750,22 @@ test "trivial series suppress to null in both builders" {
     };
     const solo = try detailAdapter(&fake2).fetchDetail(arena_state.allocator(), core.leagues.find("mlb").?, "solo");
     try std.testing.expect(solo.series == null);
+}
+
+test "the playoff series for this game beats the regular season series" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const feed: SummaryResponse = .{
+        .seasonseries = &.{.{ .summary = "OKC wins series 2-0", .totalCompetitions = 2 }},
+        .header = .{ .competitions = &.{.{ .series = &.{
+            .{ .type = "season", .summary = "OKC wins series 2-0", .totalCompetitions = 2 },
+            .{ .type = "playoff", .summary = "OKC wins series 4-3", .totalCompetitions = 7, .events = &.{
+                .{ .id = "1" }, .{ .id = "2" }, .{ .id = "3" }, .{ .id = "4" }, .{ .id = "5" }, .{ .id = "6" }, .{ .id = "401766128" },
+            } },
+        } }} },
+    };
+    try std.testing.expectEqualStrings("OKC wins series 4-3 (game 7 of 7)", (try summarySeries(arena, feed, "401766128")).?);
 }
 
 test "playoff series wording passes through" {

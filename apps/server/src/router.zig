@@ -32,6 +32,7 @@ pub const GameRoute = struct {
     color: ?bool,
     width: ?u16,
     height: ?u16,
+    scoring_only: bool = false,
     /// Accepted for uniformity; the detail view renders no team marks,
     /// so this changes nothing (see ScoreboardRoute.art).
     art: bool = true,
@@ -46,6 +47,8 @@ pub const TeamRoute = struct {
     /// headed with it and the flagged-day section + footer day-flip links
     /// read it. Null (the default) means today.
     date: ?[]const u8 = null,
+    /// `?view=schedule` groups all available schedule rows by month.
+    expanded_schedule: bool = false,
     color: ?bool,
     width: ?u16,
     height: ?u16,
@@ -183,9 +186,7 @@ pub const StandingsRoute = struct {
 
 /// Team-list tab (`/{league}/teams`, plaintextsports parity with the
 /// Schedule/Standings/Teams tabs): every member team's id/abbrev/name in
-/// provider order. No date or week: membership is current-only. JSON-only
-/// (the team picker is a JSON-client affordance; there is no text table),
-/// so display flags are accepted for uniformity and ignored on dispatch.
+/// provider order. No date or week: membership is current-only.
 pub const TeamsRoute = struct {
     league: []const u8,
 };
@@ -241,8 +242,15 @@ pub const AllRoute = struct {
     oneline: bool = false,
 };
 
+/// NFL calendar index and exact week boards, separate from daily scores.
+pub const NflScheduleRoute = union(enum) {
+    season: ?u16,
+    week: struct { season: u16, season_type: u16, number: u16 },
+};
+
 pub const Route = union(enum) {
     home: HomeRoute,
+    nfl_schedule: NflScheduleRoute,
     leagues,
     all: AllRoute,
     scoreboard: ScoreboardRoute,
@@ -330,6 +338,10 @@ pub fn parse(target: []const u8) Route {
     else
         return .not_found;
     if (slug.len == 0) return .not_found;
+    if (parseNflSchedule(slug, query)) |route| {
+        if (std.mem.startsWith(u8, path, api_prefix)) return .not_found;
+        return route;
+    }
     // Human shortcuts: /{league}/{abbr}/today redirects to the team's
     // game today (team page fallback when none); /{league}/{abbr}/game
     // redirects to the team's most relevant game (live, today, else most
@@ -494,6 +506,7 @@ pub fn parse(target: []const u8) Route {
         if (isAllDigits(segment)) return .{ .game = .{
             .league = league,
             .id = segment,
+            .scoring_only = std.mem.eql(u8, queryValue(query, "plays") orelse "", "scoring"),
             .color = sized.color,
             .width = sized.width,
             .height = sized.height,
@@ -511,6 +524,7 @@ pub fn parse(target: []const u8) Route {
             .league = league,
             .abbr = segment,
             .date = team_day,
+            .expanded_schedule = std.mem.eql(u8, queryValue(query, "view") orelse "", "schedule"),
             .color = sized.color,
             .width = sized.width,
             .height = sized.height,
@@ -559,6 +573,25 @@ fn isAllDigits(s: []const u8) bool {
 /// the relative tokens the scoreboard honors (lowercase-exact, like ?date=).
 fn isAliasDate(s: []const u8) bool {
     return dates.validate(s) or dates.isRelativeToken(s);
+}
+
+/// Human-only NFL season index and exact week board. An untyped week
+/// is ambiguous: preseason, regular season, and postseason each have week 1.
+fn parseNflSchedule(slug: []const u8, query: []const u8) ?Route {
+    if (slug.len < 5 or !std.ascii.eqlIgnoreCase(slug[0..4], "nfl/")) return null;
+    const tail = slug[4..];
+    if (std.ascii.eqlIgnoreCase(tail, "schedule")) return .{ .nfl_schedule = .{ .season = null } };
+    const slash = std.mem.indexOfScalar(u8, tail, '/') orelse return null;
+    if (!isSeason(tail[0..slash])) return null;
+    const season = std.fmt.parseInt(u16, tail[0..slash], 10) catch unreachable;
+    const page = tail[slash + 1 ..];
+    if (std.ascii.eqlIgnoreCase(page, "schedule")) {
+        return if (season == 0) .not_found else .{ .nfl_schedule = .{ .season = season } };
+    }
+    const week = parseWeekSegment(page) orelse return null;
+    const season_type = queryUint(queryValue(query, "seasontype")) orelse return .not_found;
+    if (season == 0 or season_type > 3) return .not_found;
+    return .{ .nfl_schedule = .{ .week = .{ .season = season, .season_type = season_type, .number = week } } };
 }
 
 /// Four-digit season for the week alias (`/{league}/{YYYY}/week{N}/...`).
@@ -719,6 +752,26 @@ pub fn isJsonTarget(target: []const u8) bool {
 /// `serveDetail`) branch on this so their dispatches cannot drift.
 pub fn gameOneLine(route: GameRoute, format: Format) bool {
     return format == .text and route.oneline;
+}
+
+/// JSON and the existing one-line text view are unaffected by `?view=schedule`.
+pub fn teamSchedule(route: TeamRoute, format: Format) bool {
+    return route.expanded_schedule and (format == .html or (format == .text and !route.oneline));
+}
+
+test "team schedule mode composes with date and ignores JSON and one-line text" {
+    const target = "/mlb/phi?view=schedule&date=2026-09-06&height=1";
+    const team = parse(target).team;
+    try std.testing.expectEqualStrings("2026-09-06", team.date.?);
+    try std.testing.expect(teamSchedule(team, .text));
+    try std.testing.expect(teamSchedule(team, .html));
+    try std.testing.expect(!teamSchedule(team, formatFor(target, "application/json")));
+    const api = "/api/v1/mlb/phi?view=schedule";
+    try std.testing.expect(!teamSchedule(parse(api).team, formatFor(api, "text/html")));
+    const oneline = parse("/mlb/phi?view=schedule&0").team;
+    try std.testing.expect(!teamSchedule(oneline, .text));
+    try std.testing.expect(teamSchedule(oneline, .html));
+    try std.testing.expect(!teamSchedule(parse("/mlb/phi?view=other").team, .text));
 }
 
 /// True when the scoreboard request asks for a live SSE stream: either the
@@ -1250,6 +1303,21 @@ test "date alias parses date and matchup, human only" {
     try std.testing.expect(parse("/mlb/a/b") == .not_found);
     try std.testing.expect(parse("/mlb/phi") == .team);
     try std.testing.expect(parse("/mlb/401816828") == .game);
+}
+
+test "NFL schedule routes require an exact season and type for week boards" {
+    try std.testing.expect(parse("/nfl/schedule").nfl_schedule.season == null);
+    try std.testing.expectEqual(@as(?u16, 2025), parse("/NFL/2025/schedule/").nfl_schedule.season);
+    const week = parse("/nfl/2025/week1?seasontype=3").nfl_schedule.week;
+    try std.testing.expectEqual(@as(u16, 2025), week.season);
+    try std.testing.expectEqual(@as(u16, 3), week.season_type);
+    try std.testing.expectEqual(@as(u16, 1), week.number);
+    try std.testing.expect(parse("/nfl/2025/week1") == .not_found);
+    try std.testing.expect(parse("/nfl/2025/week1?seasontype=4") == .not_found);
+    try std.testing.expect(parse("/nfl/0000/week1?seasontype=3") == .not_found);
+    try std.testing.expect(parse("/ncaaf/2025/schedule") == .not_found);
+    try std.testing.expect(parse("/api/v1/nfl/schedule") == .not_found);
+    try std.testing.expect(parse("/nfl/2025/week1/lar-car") == .week_alias);
 }
 
 test "week alias parses season, week, and matchup, human only" {

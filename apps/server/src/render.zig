@@ -794,6 +794,15 @@ pub fn scoreHtmlWithZoneArtMtime(allocator: std.mem.Allocator, board: domain.Sco
     try w.print("<a href=\"/{s}?date={s}\">earlier</a>", .{ board.league, previous });
     try w.print("<a href=\"/{s}\">today</a>", .{board.league});
     try w.print("<a href=\"/{s}?date={s}\">later</a>", .{ board.league, next });
+    if (std.mem.eql(u8, board.league, "nfl")) try w.writeAll("<a href=\"/nfl/schedule\">schedule</a>");
+    if (leagues.find(board.league)) |league| {
+        for ([_][]const u8{ "Football", "Basketball", "Baseball", "Hockey", "Soccer" }) |sport| {
+            if (std.mem.eql(u8, league.sport, sport)) {
+                try w.print("<a href=\"/{s}/standings\">standings</a><a href=\"/{s}/teams\">teams</a>", .{ board.league, board.league });
+                break;
+            }
+        }
+    }
     try w.print("<a href=\"/api/v1/{s}?date={s}\">json</a>", .{ board.league, board.date });
     try closePageWithNav(w);
     return out.toOwnedSlice();
@@ -849,7 +858,7 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
     var current: ?usize = null;
     var part_pos: usize = 0;
     var pending_rule = false;
-    var first_row = heading_as_h1;
+    var first_row = true;
     // Name-only games (no participants) link exactly one content row
     // (the name); every later row in the block — the `TV:` line, the
     // plain-text game pointer — escapes as plain text. Participant games
@@ -870,12 +879,11 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
             continue;
         }
         if (table.isRuleLine(line)) {
-            try writeHtmlRule(w, line);
-            if (current != null and game_idx >= shown) {
-                // No more game slots: the next row is the `+N more`
-                // trailer, not a new game.
+            if (current != null) {
+                try w.writeAll("</span>");
                 current = null;
             }
+            try writeHtmlRule(w, line);
             pending_rule = true;
             continue;
         }
@@ -891,12 +899,12 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
             continue;
         }
         if (first_row) {
-            // Heading row doubles as the page `<h1>` title (the skip
-            // link's `#content` target): league context already, no link.
+            // Later digest sections still have a heading, not a game slot.
             first_row = false;
-            try w.writeAll(h1_open);
+            if (heading_as_h1) try w.writeAll(h1_open);
             try escapeInto(w, line);
-            try w.writeAll("</h1>\n");
+            if (heading_as_h1) try w.writeAll("</h1>");
+            try w.writeByte('\n');
             continue;
         }
         if (is_compact) {
@@ -906,7 +914,9 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
             if (game_idx < shown) {
                 const game = &board.games[game_idx];
                 game_idx += 1;
+                try openGameRow(w, allocator, game.*);
                 try writeGameStatusRow(w, allocator, board.league, board.date, game, line, true);
+                try w.writeAll("</span>");
                 continue;
             }
             try escapeInto(w, line);
@@ -921,6 +931,8 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
                 part_pos = 0;
                 name_linked = false;
                 game_idx += 1;
+                // One hit area from the status through the logos, excluding the rule.
+                try openGameRow(w, allocator, game.*);
                 if (gameIsLive(game.*)) try w.writeAll("<span class=\"live\">");
                 try writeGameStatusRow(w, allocator, board.league, board.date, game, line, true);
                 if (gameIsLive(game.*)) try w.writeAll("</span>");
@@ -981,6 +993,28 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
         try escapeInto(w, line);
         try w.writeByte('\n');
     }
+    if (current != null) try w.writeAll("</span>");
+}
+
+/// Carry only the values the live browser scoreboard needs to compare.
+/// Row reordering, records, and artwork should not count as score changes.
+fn openGameRow(w: *std.Io.Writer, allocator: std.mem.Allocator, game: domain.Game) !void {
+    try w.writeAll("<span class=\"game-row\" data-state=\"");
+    try escapeInto(w, game.state);
+    try w.writeAll("\" data-status=\"");
+    try escapeInto(w, game.status);
+    try w.writeAll("\" data-scores=\"");
+    var scores: std.ArrayList([2][]const u8) = .empty;
+    defer scores.deinit(allocator);
+    if (!std.mem.eql(u8, game.state, "pre")) {
+        for (game.participants) |side| if (side.id.len != 0) {
+            try scores.append(allocator, .{ side.id, side.score });
+        };
+    }
+    const encoded = try std.json.Stringify.valueAlloc(allocator, scores.items, .{});
+    defer allocator.free(encoded);
+    try escapeInto(w, encoded);
+    try w.writeAll("\">");
 }
 
 /// True when a status tail token is a zone label (`ET`, `EST`/`EDT`,
@@ -1232,9 +1266,12 @@ pub fn writeHtmlLine(w: *std.Io.Writer, allocator: std.mem.Allocator, s: []const
     try table.writeCell(&cell.writer, s, cols, null, false);
     const padded = try cell.toOwnedSlice();
     defer allocator.free(padded);
-    const trimmed = std.mem.trimEnd(u8, padded, " ");
+    try writeFittedHtmlLine(w, std.mem.trimEnd(u8, padded, " "), css, link);
+}
+
+pub fn writeFittedHtmlLine(w: *std.Io.Writer, trimmed: []const u8, css: ?[]const u8, link: ?[]const u8) !void {
     if (link) |href| {
-        try w.writeAll("<a href=\"");
+        try w.writeAll("<span class=\"link-row\"><a href=\"");
         try escapeInto(w, href);
         try w.writeAll("\">");
     }
@@ -1245,7 +1282,7 @@ pub fn writeHtmlLine(w: *std.Io.Writer, allocator: std.mem.Allocator, s: []const
     }
     try escapeInto(w, trimmed);
     if (css != null) try w.writeAll("</span>");
-    if (link != null) try w.writeAll("</a>");
+    if (link != null) try w.writeAll("</a></span>");
     try w.writeByte('\n');
 }
 
@@ -1311,7 +1348,9 @@ fn writeScoreSummaries(w: *std.Io.Writer, board: domain.Scoreboard, shown: usize
     if (shown == 0) return;
     try w.writeAll("<div class=\"sr-only\">");
     for (board.games[0..shown]) |game| {
-        try w.writeAll("<p>Game ");
+        try w.writeAll("<p data-summary-for=\"game-");
+        try escapeInto(w, game.id);
+        try w.writeAll("\">Game ");
         try escapeInto(w, game.id);
         try w.writeAll(": ");
         try escapeInto(w, game.status);
@@ -1451,11 +1490,11 @@ pub fn homeHtmlDay(allocator: std.mem.Allocator, day: ?[]const u8) ![]u8 {
         const padded = try cell.toOwnedSlice();
         defer allocator.free(padded);
         if (i == 0) try w.writeAll(h1_open);
-        try w.writeAll("<a href=\"");
+        try w.writeAll("<span class=\"link-row\"><a href=\"");
         try escapeInto(w, href);
         try w.writeAll("\">");
         try escapeInto(w, std.mem.trimEnd(u8, padded, " "));
-        try w.writeAll("</a>");
+        try w.writeAll("</a></span>");
         if (i == 0) try w.writeAll("</h1>");
         try w.writeByte('\n');
     }
@@ -1649,6 +1688,75 @@ pub fn closePageWithNav(w: *std.Io.Writer) !void {
 
 pub fn leaguesJson(allocator: std.mem.Allocator) ![]u8 {
     return validatedJson(leagues.LeagueList, allocator, .{ .leagues = &leagues.all });
+}
+
+/// Keep text and browser directories in provider order, like the JSON API.
+pub fn teamDirectory(allocator: std.mem.Allocator, list: core.schedule.TeamList, format: router.Format) ![]u8 {
+    if (format == .json) return teamsJson(allocator, list);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const title = try allocator.print("{s} teams", .{list.league_name});
+    defer allocator.free(title);
+    if (format == .html) try pageHead(w, title);
+    try writeDirectoryHeading(w, allocator, title, 52, false, format == .html);
+    var width: usize = 3;
+    for (list.teams) |team| width = @max(width, @min(10, table.textCells(team.abbrev)));
+    if (list.teams.len == 0) try w.writeAll("No teams available.\n");
+    for (list.teams) |team| {
+        var row: std.Io.Writer.Allocating = .init(allocator);
+        defer row.deinit();
+        try table.writeCell(&row.writer, team.abbrev, width, null, false);
+        try row.writer.writeAll("  ");
+        try table.writeCell(&row.writer, team.name, 52 - width - 2, null, false);
+        const line = std.mem.trimEnd(u8, row.written(), " ");
+        if (format == .html) {
+            try writeTeamLinkRow(w, allocator, list.league, team.abbrev, line);
+        } else try w.print("{s}\n", .{line});
+    }
+    if (format == .html) {
+        try w.print("</pre><nav><a href=\"/{s}\">scores</a><a href=\"/{s}/standings\">standings</a><a href=\"/api/v1/{s}/teams\">json</a>", .{ list.league, list.league, list.league });
+        try closePageWithNav(w);
+    }
+    return out.toOwnedSlice();
+}
+
+pub fn writeDirectoryHeading(w: *std.Io.Writer, allocator: std.mem.Allocator, heading: []const u8, cols: usize, color: bool, as_html: bool) !void {
+    var head: std.Io.Writer.Allocating = .init(allocator);
+    defer head.deinit();
+    const target = if (as_html) &head.writer else w;
+    try table.writeLine(target, heading, cols, "2", color and !as_html);
+    try table.writeSeparator(target, cols);
+    if (as_html) try writeEscapedBodyH1(w, head.written());
+}
+
+pub fn writeTeamLinkRow(w: *std.Io.Writer, allocator: std.mem.Allocator, league: []const u8, abbr: []const u8, line: []const u8) !void {
+    const href = try allocator.print("/{s}/{s}", .{ league, abbr });
+    defer allocator.free(href);
+    const routable = router.parse(href) == .team and std.mem.findAny(u8, abbr, "/?#") == null;
+    try writeFittedHtmlLine(w, line, null, if (routable) href else null);
+}
+
+test "team directory links only routable teams and keeps the API independent" {
+    const alloc = std.testing.allocator;
+    const list: core.schedule.TeamList = .{ .league = "mlb", .league_name = "MLB", .teams = &.{
+        .{ .id = "22", .abbrev = "PHI", .name = "Philadelphia Phillies" },
+        .{ .id = "23", .abbrev = "", .name = "A & B <Club>" },
+        .{ .id = "24", .abbrev = "123", .name = "Numeric" },
+    } };
+    const body = try teamDirectory(alloc, list, .text);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "PHI  Philadelphia Phillies\n     A & B <Club>") != null);
+    const page = try teamDirectory(alloc, list, .html);
+    defer alloc.free(page);
+    try std.testing.expect(std.mem.find(u8, page, "<a href=\"/mlb/PHI\">PHI  Philadelphia Phillies</a>") != null);
+    try std.testing.expect(std.mem.find(u8, page, "A &amp; B &lt;Club&gt;") != null);
+    try std.testing.expect(std.mem.find(u8, page, "href=\"/mlb/123\"") == null);
+    const payload = try teamDirectory(alloc, list, .json);
+    defer alloc.free(payload);
+    const parsed = try std.json.parseFromSlice(core.schedule.TeamList, alloc, payload, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("22", parsed.value.teams[0].id);
 }
 
 /// Team-list JSON (`GET /api/v1/{league}/teams`), through the same
