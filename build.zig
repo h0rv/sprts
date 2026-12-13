@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     b.step("run", "Run the sprts server").dependOn(&run.step);
     const tests = b.addTest(.{ .root_module = server_module });
     const test_step = b.step("test", "Run all monorepo tests");
@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
     const workers_dep = b.dependency("workers-zig", .{});
     const worker_exe = workers_zig.addWorker(b, workers_dep, b.path("apps/server/src/worker.zig"), .{
         .name = "worker",
-        .optimize = .ReleaseSmall,
+        .optimize = .small,
     });
 
     // Worker-only imports. addWorker seeds the user module with just
@@ -56,7 +56,7 @@ pub fn build(b: *std.Build) void {
     // here.
     //
     // NOTE on granularity: per-file zchema submodules (validation/openapi/…)
-    // are not expressible — Zig 0.16 requires every file to belong to exactly
+    // are not expressible — Zig requires every file to belong to exactly
     // one module, and zchema's sources import each other relatively
     // (validation→errors, routes→errors/markers/contract,
     // openapi→routes/validation), so any split fails with "file exists in
@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
     // `endpoint`, `case`, `ErrorBody`) — dispatch/app/helpers bodies are
     // never instantiated and are eliminated from the artifact.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
-    const wasm_optimize: std.builtin.OptimizeMode = .ReleaseSmall;
+    const wasm_optimize: std.lang.Optimize = .small;
     const core_wasm = b.dependency("sprts_core", .{ .target = wasm_target, .optimize = wasm_optimize }).module("sprts_core");
     const espn_wasm = b.dependency("espn_client", .{ .target = wasm_target, .optimize = wasm_optimize }).module("espn_client");
     const zchema_wasm = b.dependency("zchema", .{ .target = wasm_target, .optimize = wasm_optimize }).module("zchema");

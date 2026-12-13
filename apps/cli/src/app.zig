@@ -61,7 +61,7 @@ pub fn run(
             return error.FetchFailed;
         };
         if (res.status.class() != .success) {
-            try err.print("sprts-tui: request failed: HTTP {d}\n", .{@intFromEnum(res.status)});
+            try err.print("sprts-tui: request failed: HTTP {d}\n", .{@backingInt(res.status)});
             return error.BadResponse;
         }
         if (opts.json) return out.writeAll(res.body);
@@ -85,7 +85,7 @@ pub fn run(
             return error.FetchFailed;
         };
         if (res.status.class() != .success) {
-            try err.print("sprts-tui: request failed: HTTP {d}\n", .{@intFromEnum(res.status)});
+            try err.print("sprts-tui: request failed: HTTP {d}\n", .{@backingInt(res.status)});
             return error.BadResponse;
         }
         if (opts.json) return out.writeAll(res.body);

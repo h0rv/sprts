@@ -160,7 +160,7 @@ pub fn parseSnapshot(arena: std.mem.Allocator, csv: []const u8) ![]const Row {
         return &.{};
     };
     const header = try splitCsvLine(arena, header_line);
-    var index: [@typeInfo(@TypeOf(column_names)).array.len]?usize = .{null} ** column_names.len;
+    var index: [column_names.len]?usize = @splat(null);
     for (header, 0..) |name, i| {
         for (column_names, 0..) |wanted, w| {
             if (std.mem.eql(u8, name, wanted)) index[w] = i;

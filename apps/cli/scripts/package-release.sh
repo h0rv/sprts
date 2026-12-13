@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-compiles `sprts-tui` (ReleaseFast) and packs release tarballs plus
+# Cross-compiles `sprts-tui` (fast) and packs release tarballs plus
 # SHA256SUMS into apps/cli/dist/ (mirrors pts package-release.sh, but builds
 # every target in one run instead of one target per invocation).
 #
@@ -9,7 +9,7 @@ set -euo pipefail
 #   apps/cli/scripts/package-release.sh [target ...]
 #
 # Defaults to x86_64-linux, aarch64-linux, aarch64-macos. Override the
-# optimize mode with OPTIMIZE= (default ReleaseFast). Each tarball holds a
+# optimize mode with OPTIMIZE= (default fast). Each tarball holds a
 # top-level sprts-tui-<target>/ dir with the binary, README.md, and LICENSE
 # — the layout apps/cli/scripts/install.sh expects.
 
@@ -23,7 +23,14 @@ if [ "${#targets[@]}" -eq 0 ]; then
   targets=(x86_64-linux aarch64-linux aarch64-macos)
 fi
 
-optimize="${OPTIMIZE:-ReleaseFast}"
+optimize="${OPTIMIZE:-fast}"
+# Accept the previous OPTIMIZE values as well as Zig 0.17 mode names.
+case "$optimize" in
+  Debug) optimize=debug ;;
+  ReleaseSafe) optimize=safe ;;
+  ReleaseFast) optimize=fast ;;
+  ReleaseSmall) optimize=small ;;
+esac
 
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
