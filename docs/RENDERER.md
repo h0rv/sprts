@@ -82,6 +82,10 @@ skip link, home mark, and footer close. A specialized page may add component
 CSS, but it must build on those tokens instead of restating a second palette or
 document skeleton.
 
+The shared styles live in `apps/server/src/assets/score.css`. The home page uses `/?date=YYYY-MM-DD` for day links so the layout stays the same. An unavailable league keeps its link and an outage label. An empty schedule on a dated page does not count as an outage.
+
+On live league and game pages, `assets/live.js` requests HTML every 15 seconds while the tab is visible. It keeps the old scores if the request fails and stops when the page no longer has live games. The terminal stream is plain text, so using it here would remove team links and accessible game summaries.
+
 The home mark is one decorative SVG using `currentColor`, with an explicit
 `114x30` intrinsic size and block layout. At phone widths it becomes `95x25`.
 Do not add theme-specific duplicate SVGs or leave either SVG dimension

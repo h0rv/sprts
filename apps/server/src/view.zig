@@ -1217,6 +1217,19 @@ pub fn statusCssClass(state: []const u8) ?[]const u8 {
     return null;
 }
 
+pub fn hasHomeRow(game: domain.Game) bool {
+    return game.participants.len != 0 or game.name.len != 0;
+}
+
+/// Home rows read away first. Keep provider order when no side is known.
+pub fn orderedSides(game: domain.Game) [2]domain.Participant {
+    const first = game.participants[0];
+    const second = game.participants[1];
+    if (std.mem.eql(u8, first.home_away orelse "", "home") and !std.mem.eql(u8, second.home_away orelse "", "home"))
+        return .{ second, first };
+    return .{ first, second };
+}
+
 /// Page-wide home column widths so league, team, and score columns align
 /// down the whole page: widest slug/abbreviation among leagues with
 /// shown games (idle-league rows keep their own fixed cells). Floors
@@ -1346,14 +1359,7 @@ fn homeDuelLine(
 /// game name. Returns null for nothing to show.
 pub fn homeGameLine(allocator: std.mem.Allocator, league: *const core.leagues.League, game: domain.Game, slug_w: usize, abbr_w: usize) !?[]u8 {
     if (game.participants.len == 2) {
-        const first = game.participants[0];
-        const second = game.participants[1];
-        const away, const home_team = if (std.mem.eql(u8, second.home_away orelse "", "home"))
-            .{ first, second }
-        else if (std.mem.eql(u8, first.home_away orelse "", "home"))
-            .{ second, first }
-        else
-            .{ first, second };
+        const away, const home_team = orderedSides(game);
         const date_part = homeSplitStatus(homeShortStatus(game.status));
         // The four duel middles (column duel, single-abbr sides, bare
         // names, score-only columns) share one composer; only the middle
@@ -1386,7 +1392,7 @@ pub fn homeGameLine(allocator: std.mem.Allocator, league: *const core.leagues.Le
         try tail_buf.writer.writeAll(tail_rest);
         return try tail_buf.toOwnedSlice();
     }
-    if (game.participants.len == 0 and game.name.len == 0) return null;
+    if (!hasHomeRow(game)) return null;
     var name_buf: std.Io.Writer.Allocating = .init(allocator);
     errdefer name_buf.deinit();
     try table.writeCell(&name_buf.writer, league.slug, slug_w, null, false);
@@ -1638,15 +1644,27 @@ test "pre-post predicate gates compact on live absence" {
     // days, mixed post+pre days — goes compact; any live game, or no
     // games at all, stays out.
     const final_game: domain.Game = .{
-        .id = "1", .name = "", .starts_at = "2026-09-06T17:00Z", .state = "post", .status = "Final",
+        .id = "1",
+        .name = "",
+        .starts_at = "2026-09-06T17:00Z",
+        .state = "post",
+        .status = "Final",
         .participants = &.{.{ .id = "a", .name = "Away", .abbreviation = "AWY", .score = "2", .winner = false }},
     };
     const sched_game: domain.Game = .{
-        .id = "2", .name = "", .starts_at = "2026-09-06T23:00Z", .state = "pre", .status = "Scheduled",
+        .id = "2",
+        .name = "",
+        .starts_at = "2026-09-06T23:00Z",
+        .state = "pre",
+        .status = "Scheduled",
         .participants = &.{.{ .id = "b", .name = "Later", .abbreviation = "LTA", .score = "", .winner = false }},
     };
     const live_game: domain.Game = .{
-        .id = "3", .name = "", .starts_at = "2026-09-06T19:00Z", .state = "in", .status = "Top 7th",
+        .id = "3",
+        .name = "",
+        .starts_at = "2026-09-06T19:00Z",
+        .state = "in",
+        .status = "Top 7th",
         .participants = &.{.{ .id = "c", .name = "Live", .abbreviation = "LIV", .score = "1", .winner = false }},
     };
     const all_final: domain.Scoreboard = .{ .league = "mlb", .league_name = "MLB", .date = "2026-09-06", .source = "test", .games = &.{final_game} };

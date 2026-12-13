@@ -164,7 +164,7 @@ test "tour page wires xterm to the SSE stream with a no-JS fallback" {
     // same responsive viewport, brand, theme tokens/toggle, and one h1 target.
     try std.testing.expect(std.mem.indexOf(u8, page, "width=device-width,initial-scale=1") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, render.home_logo_mark) != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "--bg:#0d0e10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, @embedFile("assets/score.css")) != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "light/dark") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<main class=\"tour\">") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, "<h1"));

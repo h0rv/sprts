@@ -447,7 +447,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         try render.writeHtmlLine(w, allocator, line, cols, null, null);
     }
     try w.writeAll("</pre>");
-    // Live games stream like scoreboards: freshness line plus the updater
+    // Live games refresh like scoreboards: freshness line plus the updater
     // script. Final games stay byte-identical to the static render.
     if (live_page) {
         try render.writeFreshDiv(w, allocator, mtime_s);
@@ -714,7 +714,7 @@ test "live detail pages arm the updater and stamp freshness" {
     try std.testing.expect(std.mem.indexOf(u8, page, "<pre data-live=\"1\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<div class=\"fresh\" data-mtime=\"1757328000\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "updated just now") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "EventSource") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, render.live_script) != null);
     // Live content still renders; additions carry no escapes.
     try std.testing.expect(std.mem.indexOf(u8, page, "Top 7th") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "\x1b[") == null);
@@ -728,7 +728,7 @@ test "final detail pages stay static bytes" {
     try std.testing.expect(std.mem.indexOf(u8, page, "<pre>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "data-live") == null);
     try std.testing.expect(std.mem.indexOf(u8, page, "data-mtime") == null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "EventSource") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, render.live_script) == null);
 }
 
 test "detail error bodies reuse the shared error renderer" {

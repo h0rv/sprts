@@ -1,0 +1,54 @@
+:root{--bg:#151515;--ink:#efefed;--muted:#aaa9a5;--link:#afcaff;--live:#ff8975;--up:#c3c4be;--win:#93cfaa;--line:#353535;--hover:#212121;color-scheme:dark}
+html[data-theme="light"]{--bg:#fdfdfb;--ink:#20201f;--muted:#6a6965;--link:#2054af;--live:#b53521;--up:#535450;--win:#146239;--line:#dededb;--hover:#f3f3f0;color-scheme:light}
+html,body{margin:0;background:var(--bg);color:var(--ink)}
+main{max-width:520px;margin:auto;padding:clamp(24px,5vw,64px) 20px}
+pre{margin:0;font:16px/1.5 "Sprts Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;white-space:pre-wrap;word-wrap:break-word;font-kerning:none;font-variant-ligatures:none}
+pre span[aria-hidden="true"]{display:block;line-height:1;letter-spacing:0;word-spacing:0;white-space:pre;font-family:"Sprts Braille","Sprts Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-kerning:none;font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
+a{color:var(--link);text-underline-offset:.2em}
+pre a{color:var(--link);font-weight:bold;text-decoration:none}
+pre a:hover{text-decoration:underline;text-underline-offset:2px}
+a:focus-visible{outline:2px solid var(--link);outline-offset:2px}
+.dim{color:var(--muted)}
+.live{color:var(--live);font-weight:bold}
+.upcoming{color:var(--up)}
+.win{color:var(--win);font-weight:bold}
+.nobr{white-space:nowrap}
+.logo-home{display:block;width:114px;height:30px;margin:0 0 20px;line-height:0;color:var(--ink)}
+.logo-home svg{display:block;width:114px;height:30px}
+.logo-home:hover{color:var(--link)}
+h1{margin:0;padding:0;font:inherit}
+pre>h1{font-weight:bold}
+nav,.fresh,.command{font:13px/1.5 "Sprts Mono",ui-monospace,monospace;color:var(--muted)}
+nav{display:flex;flex-wrap:wrap;margin-top:18px;border-top:1px solid var(--line)}
+nav a{margin-right:16px;padding:12px 2px;text-decoration:none;color:inherit}
+nav a:hover{color:var(--link);text-decoration:underline}
+nav .theme-toggle{margin-left:auto;margin-right:0}
+.command{display:block;margin-top:24px;overflow-wrap:anywhere}
+.daily{display:block;white-space:normal}
+.dates{display:flex;align-items:center;justify-content:space-between;border-block:1px solid var(--line);font-size:14px}
+.dates a{padding:12px 0;color:var(--muted);font-weight:normal}
+.section{display:flex;align-items:center;gap:14px;margin:28px 0 8px;font:500 14px/1.5 system-ui,sans-serif}
+.section::after{content:"";height:1px;flex:1;background:var(--line)}
+.section .live::before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin:0 7px 2px 0}
+.scoreline{display:flex;align-items:baseline;justify-content:space-between;gap:0 1ch;flex-wrap:wrap;line-height:1.5;padding:5px 0}
+.scoreline:hover,.scoreline:focus-within,.league-link:hover{background:var(--hover)}
+.scoreline>a{color:var(--muted);margin:-5px 0 -5px auto;padding:5px 0;font-size:.94em;font-weight:normal;text-align:right;min-width:10ch}
+.matchup{white-space:pre-wrap}
+.matchup a{display:inline-block;min-width:3ch;color:var(--ink);font-weight:normal}
+.slug{display:none}
+.scoreline:has(.live) .slug{display:inline-block;min-width:6ch;color:var(--muted);font-size:.88em}
+.event{line-height:1.5;overflow-wrap:anywhere}
+.league-link{display:block;white-space:pre-wrap;line-height:2.1}
+.league-link a{color:var(--ink);font-weight:normal}
+.daily a:hover,.dates a:hover,.section a:hover .dim{color:var(--link)}
+.skip-link{position:absolute;left:-9999px;top:0;padding:8px;background:var(--bg);color:var(--link)}
+.skip-link:focus{position:static}
+.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+@media(max-width:480px){
+ main{padding:20px 16px}pre{font-size:clamp(12px,3.4vw,15px)}.daily{font-size:clamp(13px,3.8vw,16px)}
+ .logo-home{width:95px;height:25px;margin-bottom:12px}.logo-home svg{width:95px;height:25px}
+ .scoreline{padding:8px 0}.scoreline>a{margin-block:-8px;padding-block:8px}
+ .dates,.section{font-size:13px}.section{margin-top:22px}
+ nav a{margin-right:12px}.command{font-size:12px}
+}
+@media(prefers-contrast:more){.live{font-weight:900;text-decoration:underline}}
