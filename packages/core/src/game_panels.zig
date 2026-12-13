@@ -15,6 +15,73 @@ pub const Section = struct {
     }
 };
 
+/// Optional color for a span of a composed ASCII row. Positions and
+/// symbols stay the same without color or when copied as plain text.
+pub const Highlight = struct {
+    start: usize,
+    end: usize,
+    tone: Tone,
+
+    pub const Tone = enum {
+        away,
+        home,
+        ball,
+        run,
+
+        fn ansi(tone: Tone) []const u8 {
+            return switch (tone) {
+                .away => "38;5;153",
+                .home => "38;5;222",
+                .ball => "1;38;5;209",
+                .run => "38;5;114",
+            };
+        }
+    };
+
+    pub fn writeAnsi(mark: Highlight, w: *std.Io.Writer, row: []const u8) !void {
+        try w.writeAll(row[0..mark.start]);
+        try w.print("\x1b[{s}m{s}\x1b[0m", .{ mark.tone.ansi(), row[mark.start..mark.end] });
+        try w.writeAll(row[mark.end..]);
+    }
+};
+
+pub fn leadHighlight(row: []const u8) ?Highlight {
+    if (std.mem.indexOf(u8, row, " : ")) |axis| {
+        const start = std.mem.indexOfScalar(u8, row, '#') orelse return null;
+        const end = start + (std.mem.indexOfNone(u8, row[start..], "#") orelse row.len - start);
+        return .{ .start = start, .end = end, .tone = if (start < axis) .away else .home };
+    }
+    if (std.mem.startsWith(u8, row, "Last run: ") or std.mem.indexOf(u8, row, " closed on a ") != null) {
+        return .{ .start = 0, .end = row.len, .tone = .run };
+    }
+    return null;
+}
+
+pub fn ballHighlight(field: []const u8) ?Highlight {
+    const left = std.mem.indexOf(u8, field, " [|") orelse return null;
+    const right = std.mem.indexOf(u8, field, "|] ") orelse return null;
+    if (right <= left + 3) return null;
+    const start = left + 3 + (std.mem.indexOfScalar(u8, field[left + 3 .. right], 'o') orelse return null);
+    return .{ .start = start, .end = start + 1, .tone = .ball };
+}
+
+test "panel accents mark only the bar, run or ball spot" {
+    const away = leadHighlight("   ### :     BOS +5").?;
+    try std.testing.expectEqual(Highlight.Tone.away, away.tone);
+    const home = leadHighlight("       : ##  MIL +3").?;
+    try std.testing.expectEqual(Highlight.Tone.home, home.tone);
+    try std.testing.expectEqual(@as(usize, 2), home.end - home.start);
+    try std.testing.expect(leadHighlight("       :     Tie") == null);
+    try std.testing.expectEqual(Highlight.Tone.run, leadHighlight("MIL closed on a 7-0 run").?.tone);
+    const field = "KC [|----:----|--o-:----|] NO";
+    const ball = ballHighlight(field).?;
+    try std.testing.expectEqualStrings("o", field[ball.start..ball.end]);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try ball.writeAnsi(&out.writer, field);
+    try std.testing.expectEqualStrings("KC [|----:----|--\x1b[1;38;5;209mo\x1b[0m-:----|] NO", out.written());
+}
+
 const Side = struct {
     abbreviation: []const u8,
     score: []const u8,

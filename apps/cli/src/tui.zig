@@ -2477,7 +2477,11 @@ const Tui = struct {
                     try colorize(w, "2", heading, self.color);
                     try w.writeByte('\n');
                 }
-                for (section.rows) |line| try w.print("{s}\n", .{line});
+                for (section.rows) |line| {
+                    const accent = if (self.color and self.game_panel == .lead) core.game_panels.leadHighlight(line) else null;
+                    if (accent) |mark| try mark.writeAnsi(w, line) else try w.writeAll(line);
+                    try w.writeByte('\n');
+                }
             } else try w.writeAll("Lead chart unavailable for this play feed.\n");
             try w.writeAll("\nv  Next view\n");
             return;
@@ -2553,7 +2557,11 @@ const Tui = struct {
         }
         if (try core.detail.formatFootballField(self.gpa, parsed.value, away, home)) |field| {
             defer self.gpa.free(field);
-            if (field.len <= cols) try w.print("{s}\n", .{field});
+            if (field.len <= cols) {
+                const accent = if (self.color) core.game_panels.ballHighlight(field) else null;
+                if (accent) |mark| try mark.writeAnsi(w, field) else try w.writeAll(field);
+                try w.writeByte('\n');
+            }
         }
     }
 
@@ -4578,6 +4586,10 @@ test "live football uses the shared field strip in the terminal" {
     var tui = try Tui.init(alloc, flowIo(), fake.asTransport(), "https://example.test", .{ .view = .game, .league = "nfl", .target = "1", .date = null });
     defer tui.deinit();
     try tui.loadCurrent();
+    const tinted = try tui.buildContentBytesSizedCols(24, 80);
+    defer alloc.free(tinted);
+    try std.testing.expect(std.mem.find(u8, tinted, "\x1b[1;38;5;209mo\x1b[0m") != null);
+    tui.color = false;
     const frame = try tui.buildContentBytesSizedCols(24, 80);
     defer alloc.free(frame);
     try std.testing.expect(std.mem.find(u8, frame, "AWY ball | 4th & 2 at HME 26") != null);

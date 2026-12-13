@@ -152,7 +152,7 @@ pub fn renderText(allocator: std.mem.Allocator, game: detail.GameDetail, color: 
             for (chip_lines) |line| try table.writeLine(w, line, cols, "1;31", color);
             if (try detail.formatFootballFieldForParticipants(allocator, situation, game.participants)) |field| {
                 defer allocator.free(field);
-                try table.writeLine(w, field, cols, null, color);
+                try writePanelText(w, field, cols, color, core.game_panels.ballHighlight(field));
             }
         }
     }
@@ -175,7 +175,7 @@ pub fn renderText(allocator: std.mem.Allocator, game: detail.GameDetail, color: 
         defer vd.freeSection(allocator, chart);
         try w.writeByte('\n');
         try table.writeLine(w, chart.heading.?, cols, "2", color);
-        for (chart.rows) |line| try table.writeLine(w, line, cols, null, color);
+        for (chart.rows) |line| try writePanelText(w, line, cols, color, core.game_panels.leadHighlight(line));
     }
     if (game.plays.len > 0) {
         try w.writeByte('\n');
@@ -394,7 +394,11 @@ fn gamePage(allocator: std.mem.Allocator, game: detail.GameDetail, width: ?u16, 
             for (chip_lines) |line| try render.writeHtmlLine(w, allocator, line, cols, "live", null);
             if (try detail.formatFootballFieldForParticipants(allocator, situation, game.participants)) |field| {
                 defer allocator.free(field);
-                try render.writeHtmlLine(w, allocator, field, cols, null, null);
+                if (field.len <= cols) {
+                    try w.writeAll("<span class=\"football-field\">");
+                    try writePanelHtml(w, field, core.game_panels.ballHighlight(field));
+                    try w.writeAll("</span>\n");
+                } else try render.writeHtmlLine(w, allocator, field, cols, null, null);
             }
         }
     }
@@ -417,7 +421,15 @@ fn gamePage(allocator: std.mem.Allocator, game: detail.GameDetail, width: ?u16, 
         defer vd.freeSection(allocator, chart);
         try w.writeByte('\n');
         try render.writeHtmlLine(w, allocator, chart.heading.?, cols, "dim", null);
-        for (chart.rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
+        try w.writeAll(if (live_page) "<span class=\"lead-chart\">" else "<span class=\"lead-chart is-final\">");
+        for (chart.rows) |line| {
+            if (line.len <= cols) {
+                const trimmed = std.mem.trimEnd(u8, line, " ");
+                try writePanelHtml(w, trimmed, core.game_panels.leadHighlight(trimmed));
+                try w.writeByte('\n');
+            } else try render.writeHtmlLine(w, allocator, line, cols, null, null);
+        }
+        try w.writeAll("</span>");
     }
     if (game.plays.len > 0 and !scoring_only) {
         try w.writeByte('\n');
@@ -514,6 +526,25 @@ fn gamePage(allocator: std.mem.Allocator, game: detail.GameDetail, width: ?u16, 
     try w.print("<a href=\"/api/v1/{s}/{s}\">json</a>", .{ game.league, game.id });
     try render.closePageWithNav(w);
     return out.toOwnedSlice();
+}
+
+fn writePanelText(w: *std.Io.Writer, line: []const u8, cols: usize, color: bool, accent: ?core.game_panels.Highlight) !void {
+    if (color and line.len <= cols) {
+        if (accent) |mark| {
+            try mark.writeAnsi(w, line);
+            return w.writeByte('\n');
+        }
+    }
+    try table.writeLine(w, line, cols, null, color);
+}
+
+fn writePanelHtml(w: *std.Io.Writer, line: []const u8, accent: ?core.game_panels.Highlight) !void {
+    const mark = accent orelse return render.escapeInto(w, line);
+    try render.escapeInto(w, line[0..mark.start]);
+    try w.print("<span class=\"panel-{s}\">", .{@tagName(mark.tone)});
+    try render.escapeInto(w, line[mark.start..mark.end]);
+    try w.writeAll("</span>");
+    try render.escapeInto(w, line[mark.end..]);
 }
 
 fn writeMorePlays(w: *std.Io.Writer, allocator: std.mem.Allocator, remaining: usize, count: usize, cols: usize, scoring_only: bool) !void {
@@ -721,6 +752,7 @@ test "live football detail shows the same position in HTML and plain text" {
     const page = try detailHtml(allocator, game, 52, null);
     defer allocator.free(page);
     try std.testing.expect(std.mem.find(u8, page, "<span class=\"live\">PHI ball | 1st &amp; Goal at KC 1 | RED ZONE") != null);
+    try std.testing.expect(std.mem.find(u8, page, "<span class=\"panel-ball\">o</span>") != null);
     const visible = try vd.expectVisibleParity(allocator, page);
     defer allocator.free(visible);
     try std.testing.expect(std.mem.find(u8, visible, row) != null);

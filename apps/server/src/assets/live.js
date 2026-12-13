@@ -48,10 +48,11 @@
     for (const [id, item] of next) {
       const old = previous.get(id);
       if (!old) continue;
-      if (item.state !== old.state || item.status !== old.status ||
-          [...item.scores].some(([side, score]) => score && old.scores.has(side) && score !== old.scores.get(side))) {
-        changed.add(id);
-      }
+      const scoring = [...item.scores].some(([side, score]) =>
+        score && old.scores.has(side) && score !== old.scores.get(side));
+      if (scoring || item.state !== old.state || item.status !== old.status) changed.add(id);
+      // A clock tick can count as a status update, but shouldn't flash.
+      if (scoring || item.state !== old.state) item.row.classList.add('just-updated');
     }
     previous = next;
     applyChanges();
@@ -75,6 +76,9 @@
       // Don't take a link or a text selection out from under the reader.
       if (!board.contains(document.activeElement) && !window.getSelection()?.toString()) {
         if (!board.isEqualNode(next)) {
+          const lastField = board.querySelector('.football-field')?.textContent;
+          const field = next.querySelector('.football-field');
+          if (field && lastField && field.textContent !== lastField) field.classList.add('spot-moved');
           board.replaceChildren(...next.childNodes);
           const summaries = page.querySelector('main > .sr-only');
           const previous = document.querySelector('main > .sr-only');

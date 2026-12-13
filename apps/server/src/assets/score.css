@@ -17,6 +17,23 @@ a:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 .live{color:var(--live);font-weight:bold}
 .upcoming{color:var(--up)}
 .win{color:var(--win);font-weight:bold}
+.lead-chart{display:block}
+.panel-away,.panel-home{display:inline-block;font-weight:bold}
+.panel-away{color:var(--link)}
+.panel-home{color:var(--up)}
+.panel-run{color:var(--win);font-weight:bold}
+.football-field{color:var(--muted)}
+.panel-ball{color:var(--live);font-weight:bold}
+@media(prefers-reduced-motion:no-preference){
+ .lead-chart.is-final .panel-away{animation:bar-away 420ms ease-out both}
+ .lead-chart.is-final .panel-home{animation:bar-home 420ms ease-out both}
+ .spot-moved .panel-ball{animation:spot-moved 560ms ease-out}
+ .game-row.just-updated{animation:score-changed 1s ease-out}
+}
+@keyframes bar-away{from{clip-path:inset(0 0 0 100%)}to{clip-path:inset(0%)}}
+@keyframes bar-home{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0%)}}
+@keyframes spot-moved{from{background:var(--live);color:var(--bg)}}
+@keyframes score-changed{from{background:color-mix(in srgb,var(--live) 18%,var(--bg))}}
 .nobr{white-space:nowrap}
 .logo-home{display:block;width:114px;height:30px;margin:0 0 20px;line-height:0;color:var(--ink)}
 .logo-home svg{display:block;width:114px;height:30px}

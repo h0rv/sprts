@@ -2,7 +2,9 @@
 
 Check live sports scores in your terminal. Use `curl` for a quick result or `sprts-tui` to move between games with the keyboard. The same server also serves HTML and JSON.
 
-![demo](assets/demo.gif)
+![Animated preview of the basketball lead chart and football field, with sample scores](assets/panels.gif)
+
+[Watch the terminal demo](assets/demo.gif).
 
 ## Try it
 

@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { chromium } from 'playwright-core';
 
@@ -17,6 +19,24 @@ const events = [0, 2, 4].map(i => {
   }));
   return { id, name: 'Game', date, status, competitions: [{ id, date, status, competitors }] };
 });
+const final = { type: { state: 'post', shortDetail: 'Final' } };
+const nbaGame = match('200', 'BOS', 'NYK', final, [18, 13]);
+const nflGame = match('300', 'BUF', 'KC', { type: { state: 'in', shortDetail: 'Q4 2:22' } }, [23, 21], {
+  possession: 'a', shortDownDistanceText: '4th & 2', down: 4, distance: 2, possessionText: 'KC 26',
+});
+function match(id, away, home, status, scores, situation) {
+  const names = { BOS: 'Boston Celtics', NYK: 'New York Knicks', BUF: 'Buffalo Bills', KC: 'Kansas City Chiefs' };
+  const competitors = [away, home].map((abbreviation, i) => ({
+    homeAway: i ? 'home' : 'away', score: String(scores[i]),
+    winner: status.type.state === 'post' && scores[i] > scores[1 - i],
+    team: { id: i ? 'h' : 'a', abbreviation, displayName: names[abbreviation] },
+  }));
+  return { id, date, status, name: `${away} at ${home}`, competitions: [{ id, date, status, competitors, situation }] };
+}
+const nbaPlays = [[1,3,0],[1,3,3],[1,3,6],[2,6,6],[2,8,6],[2,8,9],[3,8,11],[3,10,11],[3,11,11],[4,11,13],[4,14,13],[4,16,13],[4,18,13]].map(
+  ([number, awayScore, homeScore]) => ({ period: { number, displayValue: `${number}${['', 'st', 'nd', 'rd', 'th'][number]} Quarter` },
+    awayScore, homeScore, scoringPlay: true, text: 'Basket' }),
+);
 const feeds = {
   scoreboard: { events },
   teams: { sports: [{ leagues: [{ teams: teams.map(team => ({ team })) }] }] },
@@ -75,12 +95,59 @@ function measure() {
   return { errors, rows: rows.length, spaces };
 }
 
+async function recordPreview(page, base, output) {
+  // This also works offline. Pause the browser's real animations and sample
+  // them at fixed times so recording doesn't depend on CPU or network speed.
+  await mkdir(output, { recursive: true });
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const frame = async (index, delay) => page.screenshot({ path: join(output, `${String(index).padStart(2, '0')}-${delay}.png`) });
+  const at = async (ms) => page.evaluate(time => {
+    for (const motion of document.getAnimations()) {
+      motion.pause();
+      motion.currentTime = time;
+    }
+  }, ms);
+  await page.goto(`${base}/nba/200`);
+  await at(0);
+  await page.evaluate(() => document.fonts.ready);
+  for (const [i, time] of [0, 60, 120, 180, 250, 330, 420].entries()) {
+    await at(time);
+    await frame(i, time === 420 ? 235 : 8);
+  }
+  const nflUrl = `${base}/nfl/300`;
+  await page.clock.install();
+  await page.goto(nflUrl);
+  await page.evaluate(() => document.fonts.ready);
+  await frame(7, 140);
+  const revised = await page.evaluate(() => {
+    const doc = new DOMParser().parseFromString(document.documentElement.outerHTML, 'text/html');
+    const spot = doc.querySelector('.panel-ball');
+    spot.previousSibling.data = 'BUF [|----:----|----:--';
+    spot.nextSibling.data = '-|] KC';
+    const chip = [...doc.querySelectorAll('.live')].find(node => node.textContent.includes('4th & 2'));
+    chip.textContent = 'BUF ball | 1st & 10 at KC 12';
+    return doc.documentElement.outerHTML;
+  });
+  await page.route(nflUrl, route => route.fulfill({ contentType: 'text/html', body: revised }));
+  await page.clock.fastForward(16000);
+  await page.locator('.football-field.spot-moved').waitFor();
+  for (const [i, time] of [0, 80, 160, 240, 330, 450, 560].entries()) {
+    await at(time);
+    await frame(i + 8, time === 560 ? 235 : 9);
+  }
+}
+
 const upstream = createServer((req, res) => {
   const endpoint = req.url.split('?')[0].split('/').at(-1);
   res.setHeader('Content-Type', 'application/json');
-  if (endpoint === 'scoreboard' && req.url.includes('/nfl/')) {
-    const final = { type: { state: 'post', shortDetail: 'Final' } };
-    res.end(JSON.stringify({ events: events.map(event => ({ ...event, status: final,
+  if (req.url.includes('/nba/') && endpoint === 'scoreboard') {
+    res.end(JSON.stringify({ events: [nbaGame] }));
+  } else if (req.url.includes('/nba/') && endpoint === 'summary') {
+    res.end(JSON.stringify({ header: { competitions: nbaGame.competitions }, plays: nbaPlays }));
+  } else if (req.url.includes('/nfl/') && endpoint === 'summary') {
+    res.end(JSON.stringify({ header: { competitions: nflGame.competitions } }));
+  } else if (endpoint === 'scoreboard' && req.url.includes('/nfl/')) {
+    res.end(JSON.stringify({ events: req.url.includes('dates=20260906') ? [nflGame] : events.map(event => ({ ...event, status: final,
       competitions: [{ ...event.competitions[0], status: final }] })) }));
   } else res.end(JSON.stringify(feeds[endpoint] ?? {}));
 });
@@ -98,7 +165,7 @@ try {
   browser = await chromium.launch({ channel: 'chrome' });
   const page = await browser.newPage();
   await page.route('**/*stream=sse*', route => route.fulfill({ contentType: 'text/event-stream', body: 'data: MLB\n\n' }));
-  const paths = ['/', '/mlb', '/nfl', '/mlb/PHI', '/mlb/100', '/mlb/standings', '/mlb/teams', '/all?date=2026-09-06', '/:help', '/mlb/tour'];
+  const paths = ['/', '/mlb', '/nfl', '/mlb/PHI', '/mlb/100', '/nba/200', '/nfl/300', '/mlb/standings', '/mlb/teams', '/all?date=2026-09-06', '/:help', '/mlb/tour'];
   const targets = {
     '/': '.scoreline', '/mlb': '.game-row', '/nfl': '.game-row',
     '/mlb/PHI': '.link-row', '/mlb/100': '.game-sides .link-row',
@@ -143,7 +210,7 @@ try {
   const liveUrl = `http://127.0.0.1:${port}/mlb`;
   await live.goto(liveUrl);
   const markup = await live.content();
-  const revised = markup.replace('data-status="Bot 7th"', 'data-status="Top 8th"');
+  const revised = markup.replace('data-state="in"', 'data-state="post"').replace('data-status="Bot 7th"', 'data-status="Final"');
   assert.notEqual(revised, markup);
   let refreshes = 0;
   await live.route(liveUrl, route => {
@@ -162,10 +229,29 @@ try {
   await live.waitForFunction(() => document.querySelector('.live-controls [role="status"]').textContent === '1 changed');
   assert.equal(await live.locator('.game-row:visible').count(), 1);
   assert.equal(await live.locator('.game-row:visible a[id^="game-"]').getAttribute('id'), 'game-100');
+  const updated = live.locator('.game-row.just-updated');
+  assert.equal(await updated.count(), 1);
+  assert.equal(await updated.evaluate(el => getComputedStyle(el).animationName), 'score-changed');
+  await live.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await updated.evaluate(el => getComputedStyle(el).animationName), 'none');
   await toggle.click();
   assert.equal(await live.locator('.game-row:visible').count(), 3);
   await live.close();
-  console.log('Layout, row links, logo alignment and live changes passed.');
+  const preview = await browser.newPage({ viewport: { width: 620, height: 470 }, colorScheme: 'dark' });
+  const base = `http://127.0.0.1:${port}`;
+  await preview.goto(`${base}/nba/200`);
+  const bars = preview.locator('.panel-away, .panel-home');
+  assert((await bars.count()) > 2, 'lead bars missing');
+  assert.equal(await preview.locator('.panel-run').textContent(), 'BOS closed on a 7-0 run');
+  assert.equal(await preview.locator('.panel-away').first().evaluate(el => getComputedStyle(el).animationName), 'bar-away');
+  await preview.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await bars.first().evaluate(el => getComputedStyle(el).animationName), 'none');
+  await preview.goto(`${base}/nfl/300`);
+  assert.equal(await preview.locator('.panel-ball').textContent(), 'o');
+  assert.match(await preview.locator('.football-field').textContent(), /^BUF .* KC$/);
+  if (process.argv[2]) await recordPreview(preview, base, process.argv[2]);
+  await preview.close();
+  console.log('Layout, row links, logo alignment, colors and live motion passed.');
 } finally {
   app.kill();
   upstream.close();
