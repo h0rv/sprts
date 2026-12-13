@@ -1720,7 +1720,7 @@ test "font routes are exact fingerprinted filenames only" {
     // layer answers the bytes with the woff2 content type.
     try std.testing.expect(parse("/fonts/plex-mono-latin1-e8993d94.woff2") == .font);
     try std.testing.expect(parse("/fonts/plex-mono-pi-b8002770.woff2") == .font);
-    try std.testing.expect(parse("/fonts/adwaita-mono-braille-4fa851e7.woff2") == .font);
+    try std.testing.expect(parse(fonts.braille_path) == .font);
     try std.testing.expectEqualStrings("plex-mono-pi-b8002770.woff2", parse("/fonts/plex-mono-pi-b8002770.woff2").font.name);
     // Serve mapping the arms share: a parsed font route resolves to
     // non-empty woff2 bytes under the woff2 content type (unknown names
@@ -1728,7 +1728,7 @@ test "font routes are exact fingerprinted filenames only" {
     for ([_][]const u8{
         "/fonts/plex-mono-latin1-e8993d94.woff2",
         "/fonts/plex-mono-pi-b8002770.woff2",
-        "/fonts/adwaita-mono-braille-4fa851e7.woff2",
+        fonts.braille_path,
     }) |target| {
         const body = fonts.find(parse(target).font.name).?;
         try std.testing.expect(body.len > 1_000);
@@ -1738,7 +1738,7 @@ test "font routes are exact fingerprinted filenames only" {
     // Query strings ride along ignored (the fingerprint is the cache
     // buster; `?v=` still serves).
     try std.testing.expect(parse("/fonts/plex-mono-latin1-e8993d94.woff2?v=1") == .font);
-    try std.testing.expect(parse("/fonts/adwaita-mono-braille-4fa851e7.woff2/") == .font);
+    try std.testing.expect(parse(fonts.braille_path ++ "/") == .font);
     // Anything else under /fonts/ is not a face: wrong hash and wrong
     // extension miss directly (the prefix is reserved, so these answer
     // not_found, never a league slug).

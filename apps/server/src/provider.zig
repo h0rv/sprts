@@ -1482,7 +1482,12 @@ const SummaryIdRef = struct {
 };
 
 const SummaryScoringPlay = struct {
+    const Label = struct { abbreviation: ?[]const u8 = null };
+
     text: []const u8 = "",
+    clock: ?SummaryClock = null,
+    team: ?Label = null,
+    scoringType: ?Label = null,
     awayScore: std.json.Value = .null,
     homeScore: std.json.Value = .null,
     period: ?SummaryPeriod = null,
@@ -2579,6 +2584,9 @@ pub fn detailFetch(self: EspnAdapter, arena: std.mem.Allocator, league: *const c
         const home_score = (try jsonText(arena, play.homeScore)) orelse "";
         try scoring_plays.append(arena, .{
             .period = try scoringPlayPeriod(arena, play.period),
+            .clock = if (play.clock) |c| c.displayValue else null,
+            .team = if (play.team) |t| t.abbreviation else null,
+            .kind = if (play.scoringType) |k| k.abbreviation else null,
             .text = play.text,
             .away_score = away_score,
             .home_score = home_score,
@@ -4682,6 +4690,17 @@ const ncaaf_detail_summary =
 const ncaaf_detail_board =
     \\{"events":[{"id":"401858432","name":"Ball State Cardinals at Ohio State Buckeyes","date":"2026-09-05T16:30Z","status":{"type":{"state":"post","shortDetail":"Final"}},"competitions":[{"id":"401858432","date":"2026-09-05T16:30Z","competitors":[{"homeAway":"away","score":"10","winner":false,"team":{"id":"2050","displayName":"Ball State Cardinals","abbreviation":"BALL"}},{"homeAway":"home","score":"48","winner":true,"team":{"id":"194","displayName":"Ohio State Buckeyes","abbreviation":"OSU"}}]}]}]}
 ;
+
+test "football scoring labels come from the feed, not a guess from the point change" {
+    const raw =
+        \\{"period":{"number":4},"clock":{"displayValue":"3:29"},"team":{"abbreviation":"ARI"},"scoringType":{"abbreviation":"TD"},"text":"91 Yd pass (Two-Point Pass Conversion Failed)","awayScore":38,"homeScore":36}
+    ;
+    const parsed = try std.json.parseFromSlice(SummaryScoringPlay, std.testing.allocator, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("TD", parsed.value.scoringType.?.abbreviation.?);
+    try std.testing.expectEqualStrings("ARI", parsed.value.team.?.abbreviation.?);
+    try std.testing.expectEqualStrings("3:29", parsed.value.clock.?.displayValue);
+}
 
 test "fetchDetail maps football scoringPlays and top-level leaders" {
     var fake = DetailFake{ .summary_body = ncaaf_detail_summary, .board_body = ncaaf_detail_board };

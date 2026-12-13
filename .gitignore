@@ -8,3 +8,7 @@ node_modules/
 .wrangler/
 .dev.vars
 data/
+.pi/tasks/
+__pycache__/
+*.pyc
+/art-all.log

@@ -25,6 +25,9 @@ class Team:
 class Source:
     name: str = "base"
 
+    def leagues(self) -> list[str]:
+        raise NotImplementedError
+
     def list_teams(self, league_slug: str) -> list[Team]:
         raise NotImplementedError
 

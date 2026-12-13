@@ -210,13 +210,15 @@ pub fn clone(comptime T: type, a: std.mem.Allocator, value: T) !T {
         },
         .@"struct" => |s| {
             var out: T = undefined;
-            inline for (s.fields) |f| @field(out, f.name) = try clone(f.type, a, @field(value, f.name));
+            inline for (s.field_names, s.field_types) |name, Field| {
+                @field(out, name) = try clone(Field, a, @field(value, name));
+            }
             return out;
         },
         .@"union" => |u| {
             const Tag = u.tag_type orelse @compileError("clone: untagged unions unsupported (" ++ @typeName(T) ++ ")");
-            inline for (u.fields) |f| {
-                if (value == @field(Tag, f.name)) return @unionInit(T, f.name, try clone(f.type, a, @field(value, f.name)));
+            inline for (u.field_names, u.field_types) |name, Field| {
+                if (value == @field(Tag, name)) return @unionInit(T, name, try clone(Field, a, @field(value, name)));
             }
             unreachable;
         },

@@ -5,8 +5,8 @@ set -euo pipefail
 # Starts a local server for the curl, TUI, and SSE scenes, then stops it.
 cd "$(dirname "$0")/.."
 mkdir -p assets
-mise exec -- zig build -Doptimize=ReleaseFast
-(cd apps/cli && mise exec -- zig build -Doptimize=ReleaseFast)
+mise exec -- zig build -Doptimize=fast
+(cd apps/cli && mise exec -- zig build -Doptimize=fast)
 export PATH="$PWD/zig-out/bin:$PWD/apps/cli/zig-out/bin:$PATH"
 ./zig-out/bin/sprts >/tmp/sprts-demo.log 2>&1 &
 server=$!

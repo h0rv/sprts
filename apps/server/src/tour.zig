@@ -44,13 +44,13 @@ pub const css_path = "/tour-assets/xterm.css";
 const tour_head =
     "<link rel=\"stylesheet\" href=\"" ++ css_path ++ "\">" ++
     "<style>" ++
-    "main.tour{max-width:900px;font:16px/1.5 \"Sprts Mono\",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}" ++
+    "main.tour{font:16px/1.5 \"Sprts Mono\",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}" ++
     ".tour header{color:var(--muted);margin-bottom:12px}.tour header h1{display:inline;color:var(--ink);font-weight:bold}" ++
-    ".tour #term{border:1px solid var(--line);min-height:240px;background:var(--bg)}" ++
-    ".tour #term .xterm{padding:8px}" ++
+    ".tour #term{border-block:1px solid var(--line);min-height:240px;background:var(--bg);overflow:auto}" ++
+    ".tour #term .xterm{padding:8px 0}" ++
     ".tour .hint{color:var(--muted);font-size:14px}.tour .hint code{color:var(--ink)}" ++
     ".tour #links{margin-top:10px;font-size:14px}.tour #links a{margin:0 14px 6px 0;display:inline-block}" ++
-    "@media(max-width:480px){main.tour{font-size:13px}.tour #term .xterm{padding:4px}}" ++
+    "@media(max-width:480px){main.tour{font-size:13px}}" ++
     "</style>";
 
 /// Full tour page for one league slug, or the digest tour when null (the
@@ -87,12 +87,16 @@ pub fn tourHtml(arena: std.mem.Allocator, league: ?[]const u8) ![]u8 {
         \\var list=document.getElementById('links');
         \\var es=null,retry=null;
         \\function palette(){var s=getComputedStyle(document.documentElement);return {background:s.getPropertyValue('--bg').trim(),foreground:s.getPropertyValue('--ink').trim(),cursor:s.getPropertyValue('--ink').trim()};}
-        \\var term=new Terminal({cursorBlink:false,theme:palette()});
+        \\var term=new Terminal({cols:52,cursorBlink:false,disableStdin:true,theme:palette()});
         \\term.open(el);
         \\new MutationObserver(function(){term.options.theme=palette();}).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
         \\function cols(){
-        \\var w=Math.floor(el.clientWidth/8.4);
-        \\return Math.max(52,Math.min(200,w||80));
+        \\// Measure the actual xterm cell. The stream and terminal must agree.
+        \\term.options.fontSize=Math.max(10,Math.min(15,Math.floor(el.clientWidth/32)));
+        \\var cell=el.querySelector('.xterm-screen').offsetWidth/term.cols;
+        \\var count=cell?Math.max(52,Math.min(200,Math.floor(el.clientWidth/cell))):52;
+        \\term.resize(count,term.rows);
+        \\return count;
         \\}
         \\function links(text){
         \\var seen={},html='',m;
@@ -164,7 +168,7 @@ test "tour page wires xterm to the SSE stream with a no-JS fallback" {
     // same responsive viewport, brand, theme tokens/toggle, and one h1 target.
     try std.testing.expect(std.mem.indexOf(u8, page, "width=device-width,initial-scale=1") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, render.home_logo_mark) != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, "--bg:#0d0e10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, @embedFile("assets/score.css")) != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "light/dark") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<main class=\"tour\">") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, "<h1"));

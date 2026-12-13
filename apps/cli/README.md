@@ -11,11 +11,11 @@ Linux/macOS (installs to `~/.local/bin/sprts-tui`):
 curl -fsSL https://raw.githubusercontent.com/h0rv/sprts/main/apps/cli/scripts/install.sh | sh
 ```
 
-From source (Zig 0.16.0 via mise):
+From source (Zig 0.17.1 via mise):
 
 ```sh
 mise install
-cd apps/cli && zig build -Doptimize=ReleaseFast --prefix ~/.local
+cd apps/cli && mise exec -- zig build -Doptimize=fast --prefix ~/.local
 ```
 
 Release tarballs (`sprts-tui-<arch>-<os>.tar.gz`) and `SHA256SUMS` are built
@@ -44,7 +44,8 @@ sprts-tui --help
 | k / up      | Move up             |
 | h / left    | Previous day        |
 | l / right   | Next day            |
-| enter       | Open game or team   |
+| enter / click | Open the selected row |
+| mouse wheel | Move up or down     |
 | b / esc     | Back                |
 | s           | Standings           |
 | /           | Filter              |
@@ -54,8 +55,7 @@ sprts-tui --help
 | q           | Quit                |
 
 Views: leagues picker -> scoreboard -> game detail -> team schedule, plus
-standings off `s`. `enter` opens the selected row (a game, or a team row
-inside game/standings); `b` pops back.
+standings off `s`. Press Enter or click a row to open it. Team schedules link back to individual games. Dates and kickoff times on those schedules use Eastern time. Press `b` to go back.
 
 ## `--plain` / SSE behavior
 
@@ -80,4 +80,4 @@ inside game/standings); `b` pops back.
 | `SPRTS_TUI_VERSION`     | Release tag for the installer, or `latest` (default) |
 | `SPRTS_TUI_ARCHIVE_URL` | Full tarball URL for the installer (skips version/platform detection) |
 | `SPRTS_TUI_REPO`        | `owner/repo` for installer + formula URLs (default: `h0rv/sprts`) |
-| `OPTIMIZE`              | Zig optimize mode for `scripts/package-release.sh` (default: `ReleaseFast`) |
+| `OPTIMIZE`              | Zig optimize mode for `scripts/package-release.sh` (default: `fast`) |

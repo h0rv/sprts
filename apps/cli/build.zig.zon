@@ -2,7 +2,7 @@
     .name = .sprts_cli,
     .version = "0.1.0",
     .fingerprint = 0xf298f93e3b4e2726,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sprts_core = .{ .path = "../../packages/core" },
         .sprts_client = .{ .path = "../../clients/sprts" },

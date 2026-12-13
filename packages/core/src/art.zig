@@ -2,12 +2,19 @@ const std = @import("std");
 const index = @import("art-index.zig");
 
 /// Grug-brain ASCII art, data-only.
-/// Marks live as braille text under art/ (written by tools/generate-art from
-/// a pluggable art source, ESPN first) and are embedded at build time --
+/// Each art/<league>.art bundle contains braille marks. The generated
+/// index selects byte ranges from the bundles embedded at build time --
 /// no parsing, no allocator, no runtime I/O. Adding a team = rerun the
 /// tool, which refreshes art-index.zig too. League banners: none yet.
 pub const Size = index.Size;
 pub const all_sizes = [_]Size{ .xs, .sm, .md };
+
+/// Half blocks compensate for terminal cells being taller than they are wide.
+pub const wordmark =
+    \\▄▄  ▄▄▄ ▄▄▄ ▄█▄ ▄▄
+    \\▀██ █▄█ █    █▄ ▀██
+    \\    ▀
+++ "\n";
 
 pub fn leagueArt(slug: []const u8) ?[]const u8 {
     _ = slug;
@@ -23,7 +30,7 @@ pub fn teamArt(league_slug: []const u8, abbreviation: []const u8, size: Size) ?[
 
 /// Colored twin of teamArt: braille cells wrapped in SGR `38;5;N` runs
 /// (same geometry as the mono mark). Null when the team has no color
-/// sidecar yet -- callers fall back to teamArt().
+/// mark yet -- callers fall back to teamArt().
 pub fn teamArtColor(league_slug: []const u8, abbreviation: []const u8, size: Size) ?[]const u8 {
     if (abbreviation.len == 0 or abbreviation.len > 16) return null;
     var upper: [16]u8 = undefined;
@@ -173,7 +180,7 @@ test "every checked-in mark is braille, width-safe, and non-empty" {
                 var rows: usize = 0;
                 var lines = std.mem.splitScalar(u8, art, '\n');
                 while (lines.next()) |line| {
-                    if (line.len == 0) continue; // trailing newline of the .txt file
+                    if (line.len == 0) continue; // trailing newline of the mark
                     rows += 1;
                     var cells: usize = 0;
                     var i: usize = 0;
@@ -229,7 +236,7 @@ test "pair geometry fits the narrowest card at every size" {
     try std.testing.expect(widest_xs * 2 + 2 <= 48);
 }
 
-test "color sidecars strip to mono, stay well-formed and width-safe" {
+test "color marks strip to mono, stay well-formed and width-safe" {
     for (all_sizes) |size| {
         var colored: usize = 0;
         for (index.leagues) |league| {
@@ -242,8 +249,7 @@ test "color sidecars strip to mono, stay well-formed and width-safe" {
                 // Interior blank braille rows carry no runs (no color
                 // starts/ends on an all-blank cell), so a plain strip
                 // over the whole blob matches; line-splitting must not
-                // drop interior empty lines (only the trailing newline
-                // of the .txt file is skipped by the split iterator).
+                // drop interior empty lines or the trailing newline.
                 var stripped: std.Io.Writer.Allocating = .init(std.testing.allocator);
                 defer stripped.deinit();
                 try stripSgr(&stripped.writer, color);
@@ -277,7 +283,7 @@ test "color sidecars strip to mono, stay well-formed and width-safe" {
             }
         }
         // Graceful subset: color exists for generated teams; teams
-        // without a sidecar still resolve mono (see teamArtColor null).
+        // without color still resolve mono (see teamArtColor null).
         try std.testing.expect(colored > 0);
     }
 }

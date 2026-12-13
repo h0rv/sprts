@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Zig 0.16.0 monorepo (`mise.toml` pins `zig 0.16.0`, `node 24.15.0`, `openapi2zig 0.5.6`). Use `mise install` then `mise run` / `mise exec --` so the pinned toolchain is used.
+Zig 0.17.1 monorepo (`mise.toml` pins `zig 0.17.1`, `node 24.15.0`, `openapi2zig 0.5.6`). Use `mise install` then `mise run` / `mise exec --` so the pinned toolchain is used.
 
 ## Commands
 

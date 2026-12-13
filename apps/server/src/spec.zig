@@ -205,6 +205,12 @@ pub fn llmsTxt(allocator: std.mem.Allocator) ![]u8 {
             "  /docs - human API reference\n" ++
             "  /llms.txt - this file\n" ++
             "\n" ++
+            "ANSWERING SCORE QUESTIONS\n" ++
+            "  For a known team, follow the 302 from /api/v1/{league}/{abbr}/last or /next. Both can return a team schedule instead of a game. A top-level team means no matching game was found.\n" ++
+            "  /last prefers a live game. For the last completed game, read last on the team schedule and check state.\n" ++
+            "  On games, pre means scheduled, in means live, post means ended. Check status for exceptions such as postponements. Never report a pre-game 0 as a result.\n" ++
+            "  For a given day use the league scoreboard with an explicit date. Cite the returned date and link to /{league}/{id}. For all leagues check degraded before saying nobody played.\n" ++
+            "\n" ++
             "JSON API\n" ++
             "  GET /api/v1/leagues - List supported leagues. (listLeagues)\n" ++
             "  GET /api/v1/all - Scores for all leagues and date. params: date=YYYY-MM-DD. degraded lists outage slugs. (getAll)\n" ++
@@ -272,6 +278,8 @@ pub fn llmsTxt(allocator: std.mem.Allocator) ![]u8 {
             "  curl localhost:8080/api/v1/all\n" ++
             "  curl localhost:8080/api/v1/mlb?date=2026-09-06\n" ++
             "  curl localhost:8080/api/v1/mlb/teams\n" ++
+            "  curl -L localhost:8080/api/v1/mlb/PHI/last\n" ++
+            "  curl -L localhost:8080/api/v1/mlb/PHI/next\n" ++
             "  curl -L localhost:8080/mlb/2026-09-06/cle-bal\n" ++
             "  curl localhost:8080/mlb/401816828?0\n" ++
             "  curl -L localhost:8080/mlb/2026-09-09/min-det\n" ++
@@ -576,8 +584,8 @@ test "llms.txt examples all route" {
         try std.testing.expect(router.parse(path) != .not_found);
     }
     try std.testing.expect(count >= 8);
-    // Outage and zone/source contracts live in the agent surface too.
-    for ([_][]const u8{ "degraded", "off-day", "UTC", "site.api.espn.com" }) |token| {
+    // Include the redirect fallback and state semantics, not just sample URLs.
+    for ([_][]const u8{ "degraded", "off-day", "UTC", "site.api.espn.com", "/api/v1/mlb/PHI/last", "/api/v1/mlb/PHI/next", "top-level team", "pre means scheduled" }) |token| {
         try std.testing.expect(std.mem.indexOf(u8, doc, token) != null);
     }
 }

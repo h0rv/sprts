@@ -2,6 +2,7 @@
   "name": "sprts-cloudflare",
   "private": true,
   "scripts": {
+    "check:layout": "zig build && node tools/check-layout.mjs",
     "cf:types": "wrangler types",
     "cf:check": "tsc --noEmit && wrangler deploy --dry-run",
     "cf:deploy": "wrangler deploy",
@@ -14,6 +15,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "latest",
     "@types/node": "latest",
+    "playwright-core": "1.66.0",
     "typescript": "latest",
     "wrangler": "4.129.0"
   }

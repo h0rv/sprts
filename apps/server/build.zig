@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     b.step("run", "Run the server").dependOn(&run.step);
     const tests = b.addTest(.{ .root_module = server });
     b.step("test", "Run server tests").dependOn(&b.addRunArtifact(tests).step);

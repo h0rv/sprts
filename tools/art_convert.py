@@ -10,7 +10,10 @@ from __future__ import annotations
 import io
 import re
 import urllib.request
-from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as PillowImage
 
 # (size, cell columns). sm is the board mark: 22 cells carries internal
 # detail (animal faces, interlocks) that 18 cells turns to mush.
@@ -24,7 +27,7 @@ def load_gray(path: str | None, url: str | None):
     return gray
 
 
-def load_both(path: str | None, url: str | None):
+def load_both(path: str | None, url: str | None) -> tuple[PillowImage, PillowImage]:
     """Load a logo as (gray, rgba), normalized to a centered square.
 
     load_gray() stays the mono entry point so existing callers are
@@ -47,6 +50,13 @@ def load_both(path: str | None, url: str | None):
     white = Image.new("RGBA", im.size, (255, 255, 255, 255))
     gray = Image.alpha_composite(white, im).convert("L")
     bbox = ImageChops.invert(gray).getbbox()
+    if bbox is None:
+        # White artwork on transparency disappears against white paper.
+        # Its alpha channel still contains the silhouette.
+        alpha = im.getchannel("A")
+        if ImageChops.invert(alpha).getbbox() is not None:
+            gray = ImageChops.invert(alpha)
+            bbox = alpha.getbbox()
     if bbox:
         gray = gray.crop(bbox)
         im = im.crop(bbox)
@@ -60,7 +70,7 @@ def load_both(path: str | None, url: str | None):
     return square_gray, square_rgba
 
 
-def otsu_threshold(small) -> int:
+def otsu_threshold(small: PillowImage) -> int:
     hist = small.histogram()
     total = sum(hist)
     best, best_t, sum_all = 0.0, 128, sum(i * h for i, h in enumerate(hist))
@@ -81,7 +91,7 @@ def otsu_threshold(small) -> int:
     return best_t
 
 
-def grid_size(gray, cols: int) -> tuple[int, int]:
+def grid_size(gray: PillowImage, cols: int) -> tuple[int, int]:
     """Cell-grid pixel dims for cols-wide braille. Shared by mono/color."""
     w, h = gray.size
     # 2x4 pixels per cell; cells are ~2x tall, hence the 0.5.
@@ -123,24 +133,34 @@ def strip_sgr(text: str) -> str:
     return _SGR_RE.sub("", text)
 
 
-def to_braille_color(gray, color_img, cols: int) -> list[str]:
+def _dot_grid(gray: PillowImage, cols: int) -> tuple[int, int, list[bool]]:
+    """Use the same pixels for mono and color, including black at threshold zero."""
+    from PIL import Image, ImageOps
+
+    width, height = grid_size(gray, cols)
+    probe = gray.resize((8, 8), Image.Resampling.BILINEAR)
+    if sum(probe.tobytes()) / 64 < 128 and gray.getbbox() is not None:
+        gray = ImageOps.invert(gray)
+    small = gray.resize((width, height), Image.Resampling.LANCZOS)
+    # Otsu counts the threshold bin in the darker class. Excluding it
+    # erased every ink pixel in a two-tone mark with no antialiasing.
+    threshold = otsu_threshold(small)
+    return width, height, [value <= threshold for value in small.tobytes()]
+
+
+def to_braille_color(gray: PillowImage, color_img: PillowImage, cols: int) -> list[str]:
     """Color twin of to_braille(): same geometry, SGR `38;5;N` runs.
 
     Per cell, average the RGB of inked (dark + opaque) pixels and quantize
     to xterm-256. Transparent/background cells stay uncolored. Stripping
     all `\\x1b[...m` runs must reproduce to_braille(gray, cols) exactly.
     """
-    from PIL import Image, ImageOps
+    from PIL import Image
 
-    probe = gray.resize((8, 8), Image.BILINEAR)
-    if sum(probe.tobytes()) / 64 < 128:
-        gray = ImageOps.invert(gray)
-    px_w, px_h = grid_size(gray, cols)
-    small = gray.resize((px_w, px_h), Image.LANCZOS)
-    threshold = otsu_threshold(small)
-    px = list(small.tobytes())
-    dots = [1 if v < threshold else 0 for v in px]
-    cells = color_img.resize((px_w, px_h), Image.BILINEAR).load()
+    px_w, px_h, dots = _dot_grid(gray, cols)
+    if color_img.mode != "RGBA":
+        raise ValueError("expected an RGBA logo")
+    cells = color_img.resize((px_w, px_h), Image.Resampling.BILINEAR).tobytes()
     per_cell: list[list[tuple[str, int | None]]] = []
     for by in range(0, px_h, 4):
         crowns: list[tuple[str, int | None]] = []
@@ -154,7 +174,8 @@ def to_braille_color(gray, color_img, cols: int) -> list[str]:
             ):
                 if dots[(by + dy) * px_w + bx + dx]:
                     bits |= mask
-                    r, g, b, a = cells[bx + dx, by + dy]
+                    start = 4 * ((by + dy) * px_w + bx + dx)
+                    r, g, b, a = cells[start : start + 4]
                     if a >= 128:
                         rs += r
                         gs += g
@@ -210,39 +231,9 @@ def crowns_up_to(crowns: list[tuple[str, int | None]], n: int):
     return crowns[:n]
 
 
-def check_color_file(path: Path, mono_path: Path) -> None:
-    """Validate a `.color.txt` sidecar against its mono twin."""
-    text = path.read_text(encoding="utf-8")
-    assert text.endswith("\n"), f"{path}: missing trailing newline"
-    mono = mono_path.read_text(encoding="utf-8")
-    assert strip_sgr(text) == mono, f"{path}: strip != mono {mono_path.name}"
-    for line in text.split("\n"):
-        if not line:
-            continue
-        stripped = strip_sgr(line)
-        assert len(stripped) <= MAX_COLS, f"{path}: line wider than {MAX_COLS} cells"
-        for ch in stripped:
-            assert 0x2800 <= ord(ch) <= 0x28FF, f"{path}: non-braille char {ch!r}"
-        for run in re.findall(r"\x1b\[([0-9;]+)m", line):
-            assert run == "0" or run.startswith("38;5;"), f"{path}: bad SGR {run!r}"
-            if run.startswith("38;5;"):
-                n = int(run.split(";")[2])
-                assert 16 <= n <= 255, f"{path}: xterm index out of range: {n}"
-
-
-def to_braille(gray, cols: int) -> list[str]:
+def to_braille(gray: PillowImage, cols: int) -> list[str]:
     """Render cols-wide braille cells; height follows the logo aspect."""
-    from PIL import Image, ImageOps
-
-    # Dark-on-transparent marks composited onto white would vanish; flip them.
-    probe = gray.resize((8, 8), Image.BILINEAR)
-    if sum(probe.tobytes()) / 64 < 128:
-        gray = ImageOps.invert(gray)
-    px_w, px_h = grid_size(gray, cols)
-    small = gray.resize((px_w, px_h), Image.LANCZOS)
-    threshold = otsu_threshold(small)
-    px = list(small.tobytes())
-    dots = [1 if v < threshold else 0 for v in px]
+    px_w, px_h, dots = _dot_grid(gray, cols)
     rows: list[str] = []
     for by in range(0, px_h, 4):
         row = ""
@@ -271,13 +262,23 @@ def to_braille(gray, cols: int) -> list[str]:
     return rows
 
 
-def check_file(path: Path) -> None:
-    """Validate a checked-in mark (used by --check and Zig tests mirror it)."""
-    text = path.read_text(encoding="utf-8")
-    assert text.endswith("\n"), f"{path}: missing trailing newline"
-    for line in text.split("\n"):
-        if not line:
-            continue
-        assert len(line) <= MAX_COLS, f"{path}: line wider than {MAX_COLS} cells"
+def check_mark(name: str, mono: str, color: str) -> None:
+    """Validate one bundled mark and its optional color twin."""
+    if not mono.endswith("\n") or not mono.strip(BLANK + "\n"):
+        raise SystemExit(f"{name}: empty mark or missing trailing newline")
+    for line in mono.split("\n"):
+        if len(line) > MAX_COLS:
+            raise SystemExit(f"{name}: line wider than {MAX_COLS} cells")
         for ch in line:
-            assert 0x2800 <= ord(ch) <= 0x28FF, f"{path}: non-braille char {ch!r}"
+            if not 0x2800 <= ord(ch) <= 0x28FF:
+                raise SystemExit(f"{name}: non-braille char {ch!r}")
+    if not color:
+        return
+    if not color.endswith("\n") or strip_sgr(color) != mono:
+        raise SystemExit(f"{name}: color mark does not match mono")
+    for run in _SGR_RE.findall(color):
+        if run == "\x1b[0m":
+            continue
+        match = re.fullmatch(r"\x1b\[38;5;([0-9]{1,3})m", run)
+        if not match or not 16 <= int(match[1]) <= 255:
+            raise SystemExit(f"{name}: invalid color {run!r}")

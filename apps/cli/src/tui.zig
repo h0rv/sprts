@@ -13,6 +13,8 @@
 /// helpers (keys, viewport, filter, age, navigation, loaders, row text) are
 /// unit-tested; only the terminal loop itself needs a live TTY.
 const std = @import("std");
+const os = @import("builtin").target.os.tag;
+const mouse = @import("mouse.zig");
 const core = @import("sprts_core");
 const sprts_client = @import("sprts_client");
 const gen = sprts_client.gen;
@@ -51,7 +53,7 @@ pub const Key = enum {
 /// `none`, a known divergence from pts documented in the help overlay.
 pub fn decodeByte(b: u8) Key {
     return switch (b) {
-        'q' => .quit,
+        'q', 3 => .quit,
         'j' => .down,
         'k' => .up,
         'd', ' ' => .page_down,
@@ -143,7 +145,7 @@ pub fn moveUp(selected: usize, amount: usize) usize {
 pub fn matchesFilter(query: []const u8, fields: []const []const u8) bool {
     if (query.len == 0) return true;
     for (fields) |field| {
-        if (std.ascii.indexOfIgnoreCase(field, query) != null) return true;
+        if (std.ascii.findIgnoreCase(field, query) != null) return true;
     }
     return false;
 }
@@ -156,9 +158,9 @@ pub fn matchesFilter(query: []const u8, fields: []const []const u8) bool {
 /// clamp to zero; graduation is seconds < minutes < hours.
 pub fn formatAge(allocator: Allocator, now_s: i64, updated_s: i64) ![]u8 {
     const age: i64 = if (now_s > updated_s) now_s - updated_s else 0;
-    if (age < 60) return std.fmt.allocPrint(allocator, "updated {d}s ago", .{age});
-    if (age < 3600) return std.fmt.allocPrint(allocator, "updated {d}m ago", .{@divTrunc(age, 60)});
-    return std.fmt.allocPrint(allocator, "updated {d}h ago", .{@divTrunc(age, 3600)});
+    if (age < 60) return allocator.print("updated {d}s ago", .{age});
+    if (age < 3600) return allocator.print("updated {d}m ago", .{@divTrunc(age, 60)});
+    return allocator.print("updated {d}h ago", .{@divTrunc(age, 3600)});
 }
 
 // ---------------------------------------------------------------------------
@@ -424,19 +426,10 @@ pub const BoardCache = struct {
 pub const BoardPaint = struct {
     cache: ?*BoardCache = null,
     cost: ?*RenderCost = null,
+    hits: ?*mouse.Rows = null,
 };
 
-/// Block `sprts` wordmark topping every TUI screen. Letterforms duplicated
-/// from the server's `text_home_banner_small` in
-/// `apps/server/src/render.zig` (same 13-polygon pixel logo, one cell per
-/// pixel, 3-cell letters with 2-cell gaps). Never ANSI, like the original.
-pub const tui_banner: []const u8 =
-    \\                █
-    \\██   ███  ███  ███  ██
-    \\███  █ █  █     █   ███
-    \\ ██  ███  █     ██   ██
-    \\     █
-++ "\n";
+pub const tui_banner: []const u8 = core.art.wordmark;
 
 pub fn renderBanner(w: *std.Io.Writer) !void {
     try w.writeAll(tui_banner);
@@ -662,9 +655,8 @@ pub fn gameMarks(
 /// WITH marks render (the server scans participants and keeps the first
 /// two marked sides), side by side with a 2-cell gap when the pair fits
 /// in `cols`, stacked otherwise. Full height like the server (no cap).
-/// Color on resolves the color sidecar and strips its SGR runs (the TUI
-/// owns its own palette, so mark escapes never reach the frame); color
-/// off takes the mono mark. A side with no mark is skipped, so unknown
+/// Color uses the same contrast filter as curl. Monochrome reads the
+/// plain mark directly. A side with no mark is skipped, so unknown
 /// abbrevs yield zero rows. Caller frees each row and the slice.
 pub fn gameMarksList(
     allocator: Allocator,
@@ -673,30 +665,12 @@ pub fn gameMarksList(
     color: bool,
     cols: usize,
 ) ![][]u8 {
-    var chosen: [2][]const u8 = undefined;
-    var n_chosen: usize = 0;
-    for (abbrs) |abbr| {
-        if (n_chosen == chosen.len) break;
-        const has = if (color)
-            core.art.teamArtColor(league, abbr, .xs) orelse
-                core.art.teamArt(league, abbr, .xs)
-        else
-            core.art.teamArt(league, abbr, .xs);
-        if (has != null) {
-            chosen[n_chosen] = abbr;
-            n_chosen += 1;
-        }
-    }
-    var sides: [2]std.ArrayList([]u8) = .{ .empty, .empty };
+    // Borrow rows from the embedded marks until the final card is laid out.
+    var sides: [2]std.ArrayList([]const u8) = .{ .empty, .empty };
+    defer for (&sides) |*side| side.deinit(allocator);
     var widths: [2]usize = .{ 0, 0 };
     var n: usize = 0;
-    errdefer {
-        for (&sides) |*side| {
-            for (side.items) |row| allocator.free(row);
-            side.deinit(allocator);
-        }
-    }
-    for (chosen[0..n_chosen]) |abbr| {
+    for (abbrs) |abbr| {
         if (n == sides.len) break;
         const raw = if (color)
             core.art.teamArtColor(league, abbr, .xs) orelse
@@ -704,24 +678,11 @@ pub fn gameMarksList(
         else
             core.art.teamArt(league, abbr, .xs);
         const mark = raw orelse continue;
-        var stripped: std.Io.Writer.Allocating = .init(allocator);
-        defer stripped.deinit();
-        try core.art.stripSgr(&stripped.writer, mark);
-        const blob = try stripped.toOwnedSlice();
-        defer allocator.free(blob);
-        var collected: std.ArrayList([]const u8) = .empty;
-        defer collected.deinit(allocator);
-        var lines = std.mem.splitScalar(u8, blob, '\n');
-        while (lines.next()) |line| try collected.append(allocator, line);
-        // Drop only the trailing empty from the file's final newline;
-        // interior blanks are real logo rows.
-        if (collected.items.len > 0 and collected.items[collected.items.len - 1].len == 0)
-            _ = collected.pop();
-        // Full height like the server: every logo row renders (checked-in
-        // xs marks are ~4 rows; the scroll window owns overflow).
-        for (collected.items) |line| {
+        var lines = std.mem.splitScalar(u8, mark, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 and lines.peek() == null) break;
             widths[n] = @max(widths[n], core.art.countCells(line));
-            try sides[n].append(allocator, try allocator.dupe(u8, line));
+            try sides[n].append(allocator, line);
         }
         if (sides[n].items.len == 0) continue;
         n += 1;
@@ -743,20 +704,23 @@ pub fn gameMarksList(
                     while (g < gap) : (g += 1) try row.writer.writeByte(' ');
                 }
                 const line = if (r < sides[i].items.len) sides[i].items[r] else "";
-                try row.writer.writeAll(line);
+                try core.ink.writeTerminalMark(&row.writer, line);
                 var pad: usize = widths[i] - core.art.countCells(line);
                 while (pad > 0) : (pad -= 1) try row.writer.writeByte(' ');
             }
-            try out.append(allocator, try allocator.dupe(u8, std.mem.trimEnd(u8, row.written(), " ")));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try allocator.dupe(u8, std.mem.trimEnd(u8, row.written(), " ")));
         }
     } else {
         for (sides[0..n]) |side| {
-            for (side.items) |line| try out.append(allocator, try allocator.dupe(u8, line));
+            try out.ensureUnusedCapacity(allocator, side.items.len);
+            for (side.items) |line| {
+                var row: std.Io.Writer.Allocating = .init(allocator);
+                defer row.deinit();
+                try core.ink.writeTerminalMark(&row.writer, line);
+                out.appendAssumeCapacity(try row.toOwnedSlice());
+            }
         }
-    }
-    for (sides[0..n]) |*side| {
-        for (side.items) |row| allocator.free(row);
-        side.deinit(allocator);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -829,7 +793,17 @@ pub const ViewContext = struct {
 pub fn renderHeader(w: *std.Io.Writer, ctx: ViewContext) !void {
     if (ctx.color) try w.writeAll("\x1b[2m");
     if (ctx.league_name.len > 0) {
-        try w.print("{s} ({s}) — {s}  [{s}]", .{ ctx.league_name, ctx.league, ctx.date, ctx.view_label });
+        const short_width = textCells(ctx.league) + textCells(ctx.view_label) + " []".len;
+        const dated_width = short_width + 1 + textCells(ctx.date);
+        if (dated_width + textCells(ctx.league_name) + textCells(" () — ") <= ctx.term_cols) {
+            try w.print("{s} ({s}) — {s}  [{s}]", .{ ctx.league_name, ctx.league, ctx.date, ctx.view_label });
+        } else if (ctx.date.len > 0 and dated_width <= ctx.term_cols) {
+            try w.print("{s} {s} [{s}]", .{ ctx.league, ctx.date, ctx.view_label });
+        } else if (short_width <= ctx.term_cols) {
+            try w.print("{s} [{s}]", .{ ctx.league, ctx.view_label });
+        } else {
+            try w.print("[{s}]", .{ctx.view_label});
+        }
     } else {
         try w.print("sprts  [{s}]", .{ctx.view_label});
     }
@@ -882,6 +856,7 @@ pub fn renderBoardRows(
             continue;
         }
         if (emitted >= visible) return;
+        const row_start = w.end;
         var status: std.Io.Writer.Allocating = .init(allocator);
         defer status.deinit();
         try status.writer.print("{s}{s}", .{ if (filtered == selected) "> " else "  ", game.status });
@@ -904,7 +879,7 @@ pub fn renderBoardRows(
         var rows_borrowed: ?[][]u8 = null;
         if (paint) |pt| {
             if (pt.cache) |cache| {
-                rows_key = try std.fmt.allocPrint(allocator, "r:{s}:{d}:{d}", .{ game.id, @intFromBool(opts.color), opts.cols });
+                rows_key = try allocator.print("r:{s}:{d}:{d}", .{ game.id, @intFromBool(opts.color), opts.cols });
                 if (cache.get(rows_key.?)) |hit| {
                     rows_borrowed = hit;
                     if (pt.cost) |c| c.row_hits += hit.len;
@@ -913,7 +888,9 @@ pub fn renderBoardRows(
         }
         const prows: [][]u8 = rows_borrowed orelse blk: {
             for (game.participants) |p| {
-                try rows_scratch.append(allocator, try participantRow(allocator, p, opts.cols));
+                var side = p;
+                if (std.mem.eql(u8, game.state, "pre")) side.score = "";
+                try rows_scratch.append(allocator, try participantRow(allocator, side, opts.cols));
             }
             if (paint) |pt| {
                 if (pt.cost) |c| c.row_builds += rows_scratch.items.len;
@@ -973,8 +950,12 @@ pub fn renderBoardRows(
                 marks_owned = true;
                 break :blk built;
             };
-            for (marks) |line| try w.print("{s}\n", .{line});
+            if (marks.len != 0) {
+                try w.writeByte('\n');
+                for (marks) |line| try w.print("  {s}\n", .{line});
+            }
         }
+        if (paint) |pt| if (pt.hits) |hits| try hits.record(allocator, w, row_start, filtered);
         try renderRule(w, opts.cols);
         filtered += 1;
         emitted += 1;
@@ -999,17 +980,61 @@ pub fn autoLabel(auto_refresh: bool, view: ViewTag) []const u8 {
 /// short hint line so the footer never wraps.
 pub fn renderFooter(w: *std.Io.Writer, ctx: ViewContext) !void {
     const auto = autoLabel(ctx.auto_refresh, ctx.view);
-    if (ctx.err) |msg| try w.print("ERROR: {s}\n", .{msg});
-    if (ctx.term_cols < narrow_term_cols) {
-        try w.print("{s} · auto:{s} · j/k · q quit\n", .{ ctx.age_text, auto });
-        return;
+    if (ctx.err) |msg| {
+        try w.writeAll("ERROR: ");
+        const end, const cut = fitEnd(msg, ctx.term_cols -| 7);
+        try writeSanitized(w, msg[0..end]);
+        if (cut) try w.writeAll("…");
+        try w.writeByte('\n');
     }
-    try w.print("{s} · auto:{s} · j/k move · ", .{ ctx.age_text, auto });
-    if (ctx.view == .board) try w.writeAll("h/l day · ");
-    try w.writeAll("enter open · s standings · / filter · r refresh · a auto · ? help ·");
-    if (ctx.view == .game) try w.writeAll(" b back ·");
-    try w.writeAll(" q quit\n");
+    // The footer is painted on the last terminal row. Reserve quit before
+    // adding hints so a refresh never wraps and scrolls the board away.
+    const quit = "q quit";
+    var left = ctx.term_cols -| quit.len;
+    const status_width = "auto:  ".len + auto.len;
+    if (ctx.age_text.len > 0 and ctx.age_text.len + 2 + status_width <= left) {
+        try w.print("{s}  ", .{ctx.age_text});
+        left -= ctx.age_text.len + 2;
+    }
+    if (status_width <= left) {
+        try w.print("auto:{s}  ", .{auto});
+        left -= status_width;
+    }
+    const context = switch (ctx.view) {
+        .board => "h/l day",
+        .game, .team, .standings => "b back",
+        .leagues => "",
+    };
+    const hints = [_][]const u8{ "? help", context, "enter open", "j/k move", "/ filter", "r refresh", "a auto", "s standings" };
+    for (hints, 0..) |hint, i| {
+        if (i > 0 and ctx.term_cols < narrow_term_cols) break;
+        if (hint.len == 0 or hint.len + 2 > left) continue;
+        try w.print("{s}  ", .{hint});
+        left -= hint.len + 2;
+    }
+    try w.writeAll(quit ++ "\n");
 }
+
+// Keep every key and the close hint above the footer at 24 by 24.
+const compact_help =
+    \\sprts-tui - Help
+    \\j/down   Move down
+    \\k/up     Move up
+    \\h/left   Previous day
+    \\l/right  Next day
+    \\enter    Open game/team
+    \\b/esc    Back
+    \\s        Standings
+    \\/        Filter
+    \\r        Refresh
+    \\a        Auto-refresh
+    \\?        This help
+    \\q        Quit
+    \\Live: SSE if auto is on.
+    \\o is unbound.
+    \\Press ? or b to close.
+    \\
+;
 
 pub fn renderHelp(w: *std.Io.Writer) !void {
     try w.writeAll(
@@ -1050,10 +1075,30 @@ pub fn footerLineCount(ctx: ViewContext) usize {
 /// Slug cell matching the server home list (`homeDay` pads slugs to 13).
 pub const league_slug_w: usize = 13;
 
-/// Compose a viewport-fitted frame: top (banner + heading) and footer
-/// (commands) are never sacrificed — the footer ALWAYS owns the bottom
-/// terminal rows, even on tiny terminals. The body is clipped from the
-/// end and padded with blanks so the frame is exactly `term_rows` lines.
+/// A game can occupy many physical rows. The item scroll position alone
+/// doesn't guarantee that the selection survives clipping. Leave room for
+/// both scores below its status, preferably starting on a card boundary.
+fn bodyStart(lines: []const []const u8, height: usize) usize {
+    if (height == 0 or lines.len <= height) return 0;
+    for (lines, 0..) |line, i| {
+        const text = if (std.mem.startsWith(u8, line, "\x1b["))
+            line[(std.mem.indexOfScalar(u8, line, 'm') orelse continue) + 1 ..]
+        else
+            line;
+        if (!std.mem.startsWith(u8, text, "> ")) continue;
+        const last = @min(i, lines.len - height);
+        const start = @min(last, i -| (height -| 3));
+        if (start == 0) return 0;
+        for (start..last + 1) |j| {
+            if (std.mem.startsWith(u8, lines[j - 1], "─")) return j;
+        }
+        return start;
+    }
+    return 0;
+}
+
+/// Compose a viewport-fitted frame: the footer owns the bottom terminal
+/// rows, and the visible body is padded to exactly `term_rows` lines.
 /// Absurd heights (top + footer overfull) drop banner lines first; the
 /// key line is the LAST footer line, so it survives down to 1 row.
 pub fn layoutFrame(
@@ -1063,6 +1108,38 @@ pub fn layoutFrame(
     body: []const u8,
     footer: []const u8,
 ) ![]u8 {
+    return layoutFrameCols(allocator, term_rows, std.math.maxInt(usize), top, body, footer, null);
+}
+
+// Clip only overflowing rows. Keep entire UTF-8 characters and restore
+// color when the original reset falls beyond the right edge.
+fn writeViewportLine(w: *std.Io.Writer, line: []const u8, cols: usize) !void {
+    if (line.len <= cols or core.art.countCells(line) <= cols) {
+        try w.writeAll(line);
+    } else if (cols > 0) {
+        var end: usize = 0;
+        var cells: usize = 0;
+        var colored = false;
+        while (end < line.len) {
+            if (std.mem.startsWith(u8, line[end..], "\x1b[")) {
+                const m = std.mem.findScalar(u8, line[end..], 'm') orelse break;
+                end += m + 1;
+                colored = true;
+                continue;
+            }
+            const d = decodeCell(line, end);
+            cells += cellWidth(d.cp);
+            if (cells >= cols) break;
+            end += d.len;
+        }
+        try w.writeAll(line[0..end]);
+        try w.writeAll("…");
+        if (colored) try w.writeAll("\x1b[0m");
+    }
+    try w.writeByte('\n');
+}
+
+fn layoutFrameCols(allocator: Allocator, term_rows: usize, term_cols: usize, top: []const u8, body: []const u8, footer: []const u8, hits: ?*mouse.Rows) ![]u8 {
     var top_lines: std.ArrayList([]const u8) = .empty;
     defer top_lines.deinit(allocator);
     var body_lines: std.ArrayList([]const u8) = .empty;
@@ -1082,20 +1159,17 @@ pub fn layoutFrame(
     const pad: usize = rem - bkeep;
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    for (top_lines.items[tstart..]) |line| {
-        try out.writer.writeAll(line);
-        try out.writer.writeByte('\n');
+    for (top_lines.items[tstart..]) |line| try writeViewportLine(&out.writer, line, term_cols);
+    const start = bodyStart(body_lines.items, bkeep);
+    if (hits) |map| {
+        map.top = tkeep;
+        map.skipped = start;
+        map.visible = bkeep;
     }
-    for (body_lines.items[0..bkeep]) |line| {
-        try out.writer.writeAll(line);
-        try out.writer.writeByte('\n');
-    }
+    for (body_lines.items[start..][0..bkeep]) |line| try writeViewportLine(&out.writer, line, term_cols);
     var p: usize = 0;
     while (p < pad) : (p += 1) try out.writer.writeByte('\n');
-    for (foot_lines.items[fstart..]) |line| {
-        try out.writer.writeAll(line);
-        try out.writer.writeByte('\n');
-    }
+    for (foot_lines.items[fstart..]) |line| try writeViewportLine(&out.writer, line, term_cols);
     return out.toOwnedSlice();
 }
 
@@ -1319,18 +1393,18 @@ const poll_tick_ms: i32 = 1000;
 const refresh_interval_s: i64 = 15;
 pub const settled_interval_s: i64 = 60;
 
-/// Slow poll cadence for settled boards and standings: slow-moving data
-/// that still needs day-boundary exactness without refetching full JSON
-/// every 15s forever.
+const supports_tty = os == .linux or os == .macos;
+
 pub const RawMode = struct {
     active: bool = false,
-    original: if (@import("builtin").os.tag == .linux) std.posix.termios else void = if (@import("builtin").os.tag == .linux) undefined else {},
+    original: if (supports_tty) std.posix.termios else void = if (supports_tty) undefined else {},
 
     pub fn init() RawMode {
-        if (@import("builtin").os.tag != .linux) return .{};
+        if (!supports_tty) return .{};
         var self: RawMode = .{};
         self.original = std.posix.tcgetattr(std.posix.STDIN_FILENO) catch return .{};
         var raw = self.original;
+        raw.lflag.ISIG = false;
         raw.lflag.ICANON = false;
         raw.lflag.ECHO = false;
         std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, raw) catch return .{};
@@ -1339,7 +1413,7 @@ pub const RawMode = struct {
     }
 
     pub fn deinit(self: *RawMode) void {
-        if (@import("builtin").os.tag != .linux) return;
+        if (!supports_tty) return;
         if (self.active) std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.original) catch {};
     }
 };
@@ -1347,7 +1421,7 @@ pub const RawMode = struct {
 /// True when `fd` is a terminal (tcgetattr fails on pipes/files).
 /// No `isatty` in this Zig version; termios probing is the equivalent.
 pub fn fdIsTerminal(fd: std.posix.fd_t) bool {
-    if (@import("builtin").os.tag != .linux) return false;
+    if (!supports_tty) return false;
     _ = std.posix.tcgetattr(fd) catch return false;
     return true;
 }
@@ -1357,7 +1431,7 @@ pub fn stdioIsTerminal() bool {
 }
 
 fn inputReady(timeout_ms: i32) !bool {
-    if (@import("builtin").os.tag == .windows) return true;
+    if (os == .windows) return true;
     var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
     return try std.posix.poll(&fds, timeout_ms) != 0;
 }
@@ -1370,12 +1444,24 @@ fn readByte(io: std.Io) !u8 {
     }
 }
 
-fn readEscapeTail(io: std.Io) !Key {
-    if (!try inputReady(0)) return .back;
+fn readEscapeTail(io: std.Io, tui: *Tui) !Key {
+    if (!try inputReady(20)) return .back;
     const b1 = try readByte(io);
     if (b1 != '[') return .back;
     if (!try inputReady(0)) return .back;
     const b2 = try readByte(io);
+    if (b2 == '<') {
+        var bytes: [32]u8 = undefined;
+        for (&bytes, 0..) |*byte, i| {
+            if (!try inputReady(20)) return .none;
+            byte.* = try readByte(io);
+            if (byte.* == 'm' or byte.* == 'M') {
+                const event = mouse.parse(bytes[0 .. i + 1]) orelse return .none;
+                return tui.mouseKey(event);
+            }
+        }
+        return .none;
+    }
     // Consume a trailing `~` on `5`/`6` when present.
     if ((b2 == '5' or b2 == '6') and try inputReady(0)) {
         const b3 = try readByte(io);
@@ -1385,27 +1471,29 @@ fn readEscapeTail(io: std.Io) !Key {
     return decodeEscapeTail(&.{ '[', b2 });
 }
 
-fn readKey(io: std.Io, timeout_ms: i32) !Key {
+fn readKey(io: std.Io, timeout_ms: i32, tui: *Tui) !Key {
     if (!try inputReady(timeout_ms)) return .none;
     const first = try readByte(io);
-    if (first == escape_key) return readEscapeTail(io);
+    if (first == escape_key) return readEscapeTail(io, tui);
     return decodeByte(first);
 }
 
 fn promptFilter(io: std.Io, allocator: Allocator, old: []const u8) ![]u8 {
+    try writeStdout(io, mouse.disable);
+    defer writeStdout(io, mouse.enable) catch {};
     var out = std.Io.Writer.Allocating.init(allocator);
     defer out.deinit();
     try out.writer.print("\x1b[?25h\nfilter [{s}]: ", .{old});
     try writeStdout(io, out.written());
 
     var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(allocator);
+    defer list.deinit(allocator);
     while (true) {
         var b: [1]u8 = undefined;
         const n = try std.Io.File.stdin().readStreaming(io, &.{&b});
         if (n == 0) continue;
         if (b[0] == '\r' or b[0] == '\n') break;
-        if (b[0] == escape_key) break;
+        if (b[0] == escape_key or b[0] == 3) return allocator.dupe(u8, old);
         if (b[0] == delete_key or b[0] == backspace_key) {
             if (list.items.len > 0) {
                 list.shrinkRetainingCapacity(list.items.len - 1);
@@ -1423,9 +1511,12 @@ fn promptFilter(io: std.Io, allocator: Allocator, old: []const u8) ![]u8 {
 }
 
 fn terminalSize() struct { rows: usize, cols: usize } {
-    if (@import("builtin").os.tag == .linux) {
+    if (supports_tty) {
         var ws: std.posix.winsize = undefined;
-        const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
+        const rc = if (os == .macos)
+            std.c.ioctl(std.posix.STDOUT_FILENO, std.posix.T.IOCGWINSZ, &ws)
+        else
+            std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
         return .{
             .rows = if (rc == 0 and ws.row > 0) ws.row else 24,
             .cols = if (rc == 0 and ws.col > 0) ws.col else 80,
@@ -1442,15 +1533,10 @@ fn writeFrame(io: std.Io, bytes: []const u8) !void {
     // Re-assert hidden: the filter prompt briefly shows the cursor, and a
     // visible cursor parked on repainted cells reads as flicker.
     try writeStdout(io, "\x1b[?25l");
-    var start: usize = 0;
-    for (bytes, 0..) |b, i| {
-        if (b != '\n') continue;
-        if (i > start) try writeStdout(io, bytes[start..i]);
-        try writeStdout(io, "\x1b[K\n");
-        start = i + 1;
-    }
-    if (start < bytes.len) try writeStdout(io, bytes[start..]);
-    try writeStdout(io, "\x1b[K\x1b[J");
+    // Full frames already clear the screen. An erase after a full row
+    // clears its last cell, and a newline below the footer scrolls.
+    const end = if (std.mem.endsWith(u8, bytes, "\n")) bytes.len - 1 else bytes.len;
+    try writeStdout(io, bytes[0..end]);
 }
 
 /// Footer-only refresh: rewrite just the bottom line(s) via cursor
@@ -1507,6 +1593,7 @@ const Tui = struct {
     deduper: FrameDeduper = .{},
     cache: BoardCache,
     cost: RenderCost = .{},
+    hits: mouse.Rows = .{},
     leagues: ?sprts_client.LeagueList = null,
     board: ?sprts_client.Scoreboard = null,
     game: ?sprts_client.DetailGame = null,
@@ -1537,6 +1624,7 @@ const Tui = struct {
     }
 
     fn deinit(self: *Tui) void {
+        self.hits.items.deinit(self.gpa);
         self.cache.deinit();
         self.view_arena.deinit();
         self.nav.deinit();
@@ -1567,7 +1655,7 @@ const Tui = struct {
     /// Record a footer error, propagating allocation failure instead of
     /// swallowing it (the old `catch null` dropped load failures silently).
     fn setError(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
-        const owned = try std.fmt.allocPrint(self.gpa, fmt, args);
+        const owned = try self.gpa.print(fmt, args);
         if (self.last_error) |msg| self.gpa.free(msg);
         self.last_error = owned;
     }
@@ -1809,6 +1897,18 @@ const Tui = struct {
         return null;
     }
 
+    fn mouseKey(self: *Tui, event: mouse.Event) Key {
+        if (self.show_help) return .none;
+        switch (event) {
+            .up => return .up,
+            .down => return .down,
+            .click => |row| {
+                self.selected = self.hits.get(row) orelse return .none;
+                return .enter;
+            },
+        }
+    }
+
     fn openSelected(self: *Tui) !void {
         const frame = self.nav.current;
         switch (frame.view) {
@@ -1828,7 +1928,22 @@ const Tui = struct {
                 const entry = self.selectedStanding() orelse return;
                 try self.openFrame(.{ .view = .team, .league = frame.league, .target = entry.abbrev, .date = frame.date });
             },
-            .team => {},
+            .team => {
+                const schedule = self.team orelse return;
+                var index: usize = 0;
+                inline for (.{ schedule.last, schedule.next }) |games| {
+                    for (games) |row| {
+                        if (!matchesFilter(self.filter, &.{ row.opponent_abbrev, row.opponent_name })) continue;
+                        if (index == self.selected) {
+                            if (row.id.len == 0) return;
+                            const day = try scheduleDay(self.gpa, row.date);
+                            defer self.gpa.free(day);
+                            return self.openFrame(.{ .view = .game, .league = frame.league, .target = row.id, .date = day });
+                        }
+                        index += 1;
+                    }
+                }
+            },
         }
     }
 
@@ -2051,7 +2166,7 @@ const Tui = struct {
         var foot: std.Io.Writer.Allocating = .init(self.gpa);
         defer foot.deinit();
 
-        try renderBanner(&top.writer);
+        if (term_rows >= 18) try renderBanner(&top.writer);
 
         const visible = visibleRows(bodyRows(term_rows));
         // Width control: the board clamps to the terminal and short
@@ -2085,17 +2200,19 @@ const Tui = struct {
                 .view_label = label,
                 .filter = self.filter,
                 .color = self.color,
+                .term_cols = term_cols,
             });
         }
 
+        self.hits.clear();
         // Help owns the body but never the footer: commands stay
         // bottom-anchored even over the overlay.
         if (self.show_help) {
-            try renderHelp(&body.writer);
+            if (term_cols < 66) try body.writer.writeAll(compact_help) else try renderHelp(&body.writer);
         } else switch (frame.view) {
             .leagues => try self.renderLeagues(&body.writer, scroll, visible, cols),
             .board => try self.renderBoard(&body.writer, scroll, visible, cols, show_marks),
-            .game => try self.renderGame(&body.writer, scroll, visible, cols),
+            .game => try self.renderGame(&body.writer, scroll, visible, @min(cols, term_cols -| 2)),
             .team => try self.renderTeam(&body.writer, scroll, visible),
             .standings => try self.renderStandings(&body.writer, scroll, visible),
         }
@@ -2107,9 +2224,13 @@ const Tui = struct {
             .view = frame.view,
             .term_cols = term_cols,
         });
-        const laid = try layoutFrame(self.gpa, term_rows, top.written(), body.written(), foot.written());
+        return self.composeFrame(term_rows, term_cols, top.written(), body.written(), foot.written());
+    }
+
+    fn composeFrame(self: *Tui, rows: usize, cols: usize, top: []const u8, body: []const u8, footer: []const u8) ![]u8 {
+        const laid = try layoutFrameCols(self.gpa, rows, cols, top, body, footer, &self.hits);
         defer self.gpa.free(laid);
-        return std.fmt.allocPrint(self.gpa, "\x1b[2J\x1b[H{s}", .{laid});
+        return self.gpa.print("\x1b[2J\x1b[H{s}", .{laid});
     }
 
     /// Force a full repaint with live footer age (byte-identical bytes).
@@ -2160,7 +2281,7 @@ const Tui = struct {
         defer body.deinit();
         var foot: std.Io.Writer.Allocating = .init(self.gpa);
         defer foot.deinit();
-        try renderBanner(&top.writer);
+        if (term_rows >= 18) try renderBanner(&top.writer);
         try renderLoadingBody(&body.writer, loadingLabel(view));
         try renderFooter(&foot.writer, .{
             .age_text = "loading…",
@@ -2169,9 +2290,7 @@ const Tui = struct {
             .view = view,
             .term_cols = term_cols,
         });
-        const laid = try layoutFrame(self.gpa, term_rows, top.written(), body.written(), foot.written());
-        defer self.gpa.free(laid);
-        return std.fmt.allocPrint(self.gpa, "\x1b[2J\x1b[H{s}", .{laid});
+        return self.composeFrame(term_rows, term_cols, top.written(), body.written(), foot.written());
     }
 
     /// Footer-only refresh: live age over cursor-addressed lines.
@@ -2232,9 +2351,11 @@ const Tui = struct {
                 continue;
             }
             if (emitted >= visible) return;
+            const start = w.end;
             try w.writeAll(if (filtered == self.selected) "> " else "  ");
             try writeCell(w, entry.slug, league_slug_w);
             try w.print(" {s}\n", .{entry.name});
+            try self.hits.record(self.gpa, w, start, filtered);
             filtered += 1;
             emitted += 1;
         }
@@ -2250,7 +2371,7 @@ const Tui = struct {
             try w.writeAll("\nNo games loaded. Press r to retry.\n");
             return;
         };
-        var paint = BoardPaint{ .cache = &self.cache, .cost = &self.cost };
+        var paint = BoardPaint{ .cache = &self.cache, .cost = &self.cost, .hits = &self.hits };
         try renderBoardRows(w, self.gpa, board.league, board.games, self.filter, self.selected, scroll, visible, .{ .color = self.color, .cols = cols, .marks = show_marks }, &paint);
     }
 
@@ -2262,9 +2383,15 @@ const Tui = struct {
         const away = pickSide(game.participants, "away", 0);
         const home = pickSide(game.participants, "home", 1);
         if (away != null and home != null) {
-            try w.print("{s} {s} @ {s} {s}  {s}\n", .{
-                away.?.abbreviation, away.?.score, home.?.abbreviation, home.?.score, game.status,
-            });
+            if (std.mem.eql(u8, game.state, "pre")) {
+                try w.print("{s} @ {s}  ", .{ away.?.abbreviation, home.?.abbreviation });
+                try colorize(w, "38;5;222", game.status, self.color);
+                try w.writeByte('\n');
+            } else {
+                try w.print("{s} {s} @ {s} {s}  {s}\n", .{
+                    away.?.abbreviation, away.?.score, home.?.abbreviation, home.?.score, game.status,
+                });
+            }
         } else {
             try w.print("{s}  {s}\n", .{ game.id, game.status });
         }
@@ -2281,19 +2408,48 @@ const Tui = struct {
                 continue;
             }
             if (emitted >= visible) return;
-            const row = try participantRow(self.gpa, p, cols);
+            var side = p;
+            if (std.mem.eql(u8, game.state, "pre")) side.score = "";
+            const row = try participantRow(self.gpa, side, cols);
             defer self.gpa.free(row);
-            try w.print("{s}{s}\n", .{ if (filtered == self.selected) "> " else "  ", row });
+            const start = w.end;
+            if (self.color) try w.writeAll(if (p.winner) "\x1b[32m" else "\x1b[38;5;110m");
+            try w.writeAll(if (filtered == self.selected) "> " else "  ");
+            try w.writeAll(row);
+            if (self.color) try w.writeAll("\x1b[0m");
+            try w.writeByte('\n');
+            try self.hits.record(self.gpa, w, start, filtered);
             filtered += 1;
             emitted += 1;
         }
         if (filtered == 0) try w.writeAll("No teams match filter. Press / to change.\n");
+        if (game.scoring_plays.len > 0) {
+            try w.writeByte('\n');
+            try colorize(w, "1", "SCORING PLAYS", self.color);
+            if (away != null and home != null and away.?.abbreviation.len > 0 and home.?.abbreviation.len > 0)
+                try w.print("  {s}-{s}", .{ away.?.abbreviation, home.?.abbreviation });
+            try w.writeByte('\n');
+            for (game.scoring_plays[game.scoring_plays.len -| 5..]) |play| {
+                try w.print("{s} ", .{play.period});
+                if (play.clock) |clock| try w.print("{s:>5} ", .{clock});
+                try w.print("{s:>2}-{s:<2}  ", .{ play.away_score, play.home_score });
+                if (play.team) |team| try w.print("{s:<3} ", .{team});
+                if (play.kind) |kind| {
+                    try colorize(w, if (std.mem.eql(u8, kind, "TD")) "38;5;114" else "38;5;222", kind, self.color);
+                    try w.writeByte(' ');
+                }
+                try writeSanitized(w, play.text);
+                try w.writeByte('\n');
+            }
+        }
     }
 
-    /// Team schedule: fixed identity header, then LAST/NEXT rows routed
-    /// through the same scroll window as every other view (long schedules
-    /// scroll with live j/k). Rows are not openable (`enter` stays a
-    /// no-op) but carry the selection gutter so the cursor stays visible.
+    fn scheduleDay(allocator: Allocator, stamp: []const u8) ![]u8 {
+        if (core.date.parseTimestampUTC(stamp)) |epoch| return core.date.todayET(allocator, epoch);
+        return allocator.dupe(u8, stamp[0..@min(stamp.len, 10)]);
+    }
+
+    /// LAST and NEXT use the same opponent column, date zone and hit targets.
     fn renderTeam(self: *Tui, w: *std.Io.Writer, scroll: usize, visible: usize) !void {
         const view = self.team orelse {
             try w.writeAll("TEAM\nNo team loaded. Press r to retry.\n");
@@ -2305,41 +2461,50 @@ const Tui = struct {
         if (view.team.standing_summary) |standing| try w.print("{s}\n", .{standing});
         var filtered: usize = 0;
         var emitted: usize = 0;
-        try w.writeAll("LAST\n");
-        for (view.last) |row| {
-            if (!matchesFilter(self.filter, &.{ row.opponent_abbrev, row.opponent_name })) continue;
-            if (filtered < scroll) {
+        inline for (.{ view.last, view.next }, 0..) |games, section| {
+            var heading = false;
+            for (games) |row| {
+                if (!matchesFilter(self.filter, &.{ row.opponent_abbrev, row.opponent_name })) continue;
+                if (filtered < scroll) {
+                    filtered += 1;
+                    continue;
+                }
+                if (emitted >= visible) return;
+                if (!heading) {
+                    try w.writeByte('\n');
+                    try colorize(w, "1", if (section == 0) "LAST" else "NEXT  ·  ET", self.color);
+                    try w.writeByte('\n');
+                    heading = true;
+                }
+                const start = w.end;
+                const day = try scheduleDay(self.gpa, row.date);
+                defer self.gpa.free(day);
+                const away = std.mem.eql(u8, row.home_away, "away");
+                try w.writeAll(if (filtered == self.selected) "> " else "  ");
+                try colorize(w, "38;5;110", if (day.len == 10) day[5..] else day, self.color);
+                try w.writeAll(if (away) "  at " else "  vs ");
+                try writeCell(w, row.opponent_abbrev, 5);
+                try w.writeByte(' ');
+                if (section == 0) {
+                    const result = if (row.result.len > 0 and std.mem.findScalar(u8, "WLD", row.result[0]) != null) row.result[0..1] else "";
+                    const ink = if (std.mem.eql(u8, result, "W")) "38;5;114" else if (std.mem.eql(u8, result, "L")) "38;5;210" else "0";
+                    try colorize(w, ink, result, self.color);
+                    if (row.our_score.len != 0 and row.opp_score.len != 0) try w.print(" {s}-{s}", .{ row.our_score, row.opp_score });
+                    try w.print("  {s}", .{row.status});
+                } else {
+                    // The schedule's result already carries the local start
+                    // time after 'at ABC ' or 'vs ABC '. Keep TBD verbatim.
+                    var fields = std.mem.tokenizeScalar(u8, row.result, ' ');
+                    const where = fields.next() orelse "";
+                    const opponent = fields.next() orelse "";
+                    const time = if ((std.mem.eql(u8, where, "at") or std.mem.eql(u8, where, "vs")) and std.mem.eql(u8, opponent, row.opponent_abbrev) and fields.peek() != null) std.mem.trimStart(u8, fields.rest(), " ") else row.status;
+                    try colorize(w, "38;5;222", time, self.color);
+                }
+                try w.writeByte('\n');
+                try self.hits.record(self.gpa, w, start, filtered);
                 filtered += 1;
-                continue;
+                emitted += 1;
             }
-            if (emitted >= visible) return;
-            try w.print("{s}{s} vs {s} {s}-{s}  {s}\n", .{
-                if (filtered == self.selected) "> " else "  ",
-                row.date,
-                row.opponent_abbrev,
-                row.our_score,
-                row.opp_score,
-                row.status,
-            });
-            filtered += 1;
-            emitted += 1;
-        }
-        try w.writeAll("NEXT\n");
-        for (view.next) |row| {
-            if (!matchesFilter(self.filter, &.{ row.opponent_abbrev, row.opponent_name })) continue;
-            if (filtered < scroll) {
-                filtered += 1;
-                continue;
-            }
-            if (emitted >= visible) return;
-            try w.print("{s}{s} vs {s}  {s}\n", .{
-                if (filtered == self.selected) "> " else "  ",
-                row.date,
-                row.opponent_abbrev,
-                row.status,
-            });
-            filtered += 1;
-            emitted += 1;
         }
         if (filtered == 0) try w.writeAll("No games match filter. Press / to change.\n");
     }
@@ -2363,7 +2528,9 @@ const Tui = struct {
                 if (emitted >= visible) return;
                 const row = try standingsRowText(self.gpa, group.name, entry);
                 defer self.gpa.free(row);
+                const start = w.end;
                 try w.print("{s}{s}\n", .{ if (filtered == self.selected) "> " else "  ", row });
+                try self.hits.record(self.gpa, w, start, filtered);
                 filtered += 1;
                 emitted += 1;
             }
@@ -2405,8 +2572,8 @@ pub fn run(
 
     var raw = RawMode.init();
     defer raw.deinit();
-    try writeStdout(io, "\x1b[?1049h\x1b[?25l\x1b[2J");
-    defer writeStdout(io, "\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
+    try writeStdout(io, "\x1b[?1049h\x1b[?25l\x1b[2J" ++ mouse.enable);
+    defer writeStdout(io, mouse.disable ++ "\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
 
     var running = true;
     while (running) {
@@ -2414,7 +2581,7 @@ pub fn run(
         // throttled, silence otherwise (the old unconditional render
         // repainted ~1Hz and flickered on the per-second age ticker).
         _ = try tui.paintIfNeeded();
-        const key = readKey(io, tui.timeoutMs()) catch .none;
+        const key = readKey(io, tui.timeoutMs(), &tui) catch .none;
         switch (key) {
             .none => tui.tick(),
             .quit => running = false,
@@ -2799,6 +2966,19 @@ test "help overlay documents every required key" {
     }
 }
 
+test "footer fits the available columns across views" {
+    for ([_]ViewTag{ .board, .game, .team, .leagues, .standings }) |view| {
+        for ([_]usize{ 24, 40, 60, 80, 100, 140 }) |cols| {
+            var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer out.deinit();
+            try renderFooter(&out.writer, .{ .view = view, .term_cols = cols, .age_text = "updated 15s ago", .auto_refresh = true, .err = "Could not load the game. Try again later." });
+            var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+            while (lines.next()) |line| try std.testing.expect(textCells(line) <= cols);
+            try std.testing.expect(std.mem.endsWith(u8, out.written(), "q quit\n"));
+        }
+    }
+}
+
 test "footer carries age auto state and the key line" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -2913,15 +3093,15 @@ test "banner opens every board screen above the heading" {
     try std.testing.expect(std.mem.startsWith(u8, text, tui_banner));
     try std.testing.expect(std.mem.indexOf(u8, text, "GAMES") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "GAMES").? > tui_banner.len);
-    // Five block rows, ragged, never ANSI.
+    // Half blocks keep the wordmark compact even in tall terminal cells.
     var rows: usize = 0;
     var lines = std.mem.splitScalar(u8, tui_banner, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         rows += 1;
-        try std.testing.expect(std.mem.indexOf(u8, line, "█") != null);
+        try std.testing.expect(core.art.countCells(line) <= 24);
     }
-    try std.testing.expectEqual(@as(usize, 5), rows);
+    try std.testing.expectEqual(@as(usize, 3), rows);
     try std.testing.expect(std.mem.indexOf(u8, text[0..tui_banner.len], "\x1b") == null);
 }
 
@@ -2999,7 +3179,7 @@ test "marks show for known teams and vanish for unknown" {
             try std.testing.expect(line.len > 0);
             try std.testing.expect(core.art.countCells(line) > 0);
             try std.testing.expect(std.mem.indexOfScalar(u8, line, 0xE2) != null); // braille glyphs
-            try std.testing.expect(std.mem.indexOf(u8, line, "\x1b") == null);
+            if (!color) try std.testing.expect(std.mem.indexOf(u8, line, "\x1b") == null);
         }
         // One known side still renders its card.
         const one = try gameMarks(std.testing.allocator, "mlb", "PHI", "ZZZ", color, board_cols);
@@ -3012,6 +3192,24 @@ test "marks show for known teams and vanish for unknown" {
         const none = try gameMarks(std.testing.allocator, "mlb", "ZZZ", "QQQ", color, board_cols);
         defer std.testing.allocator.free(none);
         try std.testing.expectEqual(@as(usize, 0), none.len);
+    }
+}
+
+test "team colors preserve the mono glyphs and column widths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]usize{ 10, board_cols }) |cols| {
+        const mono = try gameMarks(arena.allocator(), "mlb", "PHI", "HOU", false, cols);
+        const vivid = try gameMarks(arena.allocator(), "mlb", "PHI", "HOU", true, cols);
+        try std.testing.expectEqual(mono.len, vivid.len);
+        var colored = false;
+        for (mono, vivid) |plain, line| {
+            colored = colored or std.mem.indexOf(u8, line, "\x1b[38;") != null;
+            var stripped: std.Io.Writer.Allocating = .init(arena.allocator());
+            try core.art.stripSgr(&stripped.writer, line);
+            try std.testing.expectEqualStrings(plain, stripped.written());
+        }
+        try std.testing.expect(colored);
     }
 }
 
@@ -3372,6 +3570,15 @@ test "board cache memos cards until the view resets" {
     try std.testing.expect(cache.get("r:2:1:52") == null);
     cache.clear();
     try std.testing.expect(cache.get("r:1:1:52") == null);
+}
+
+test "a selected game below the fold stays visible with both scores" {
+    const body = "GAMES\n  Final\nCLE 2\nBAL 3\n────\n\x1b[1;31m> Top 7th\x1b[0m\nPHI 1\nHOU 2\n────\n";
+    const frame = try layoutFrame(std.testing.allocator, 6, "MLB\n", body, "q quit\n");
+    defer std.testing.allocator.free(frame);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "> Top 7th") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "PHI 1\nHOU 2") != null);
+    try std.testing.expectEqualStrings("q quit", lastLine(frame));
 }
 
 test "commands stay bottom-anchored at every height, view, and error" {
@@ -3831,6 +4038,26 @@ fn bigTeamJson(allocator: Allocator, last_n: usize, next_n: usize) ![]u8 {
     return out.toOwnedSlice();
 }
 
+test "schedule dates use Eastern time and visible clicks open the selected game" {
+    const day = try Tui.scheduleDay(std.testing.allocator, "2026-12-25T01:15Z");
+    defer std.testing.allocator.free(day);
+    try std.testing.expectEqualStrings("2026-12-24", day);
+    var fake = FakeTransportState{ .body = canned_team };
+    var tui = try Tui.init(std.testing.allocator, flowIo(), fake.asTransport(), "https://example.test", .{ .view = .team, .league = "mlb", .target = "AWY", .date = "2026-09-06" });
+    defer tui.deinit();
+    try tui.loadCurrent();
+    const frame = try tui.buildContentBytesSized(30);
+    defer std.testing.allocator.free(frame);
+    const next = std.mem.find(u8, frame, "NEXT").?;
+    const y = std.mem.count(u8, frame[0..next], "\n");
+    try std.testing.expectEqual(Key.none, tui.mouseKey(.{ .click = y }));
+    try std.testing.expectEqual(Key.enter, tui.mouseKey(.{ .click = y + 1 }));
+    fake.body = pregame_game;
+    try tui.openSelected();
+    try std.testing.expectEqualStrings("9", tui.nav.current.target);
+    try std.testing.expectEqual(ViewTag.game, tui.nav.current.view);
+}
+
 test "team schedules scroll LAST/NEXT rows through the window" {
     const body = try bigTeamJson(std.testing.allocator, 10, 10);
     defer std.testing.allocator.free(body);
@@ -4077,9 +4304,9 @@ test "leagues scroll window follows selection" {
     for (entries, 0..) |*entry, i| {
         const n = i + 1;
         entry.* = .{
-            .name = try std.fmt.allocPrint(arena, "League {d}", .{n}),
+            .name = try arena.print("League {d}", .{n}),
             .sport = "ball",
-            .slug = try std.fmt.allocPrint(arena, "l{d:0>2}", .{n}),
+            .slug = try arena.print("l{d:0>2}", .{n}),
         };
     }
     var fake = FakeTransportState{};
@@ -4104,12 +4331,12 @@ test "standings scroll window follows selection" {
         const n = i + 1;
         entry.* = .{
             .wins = "10",
-            .team_id = try std.fmt.allocPrint(arena, "t{d}", .{n}),
+            .team_id = try arena.print("t{d}", .{n}),
             .ties = null,
             .losses = "5",
             .points = null,
-            .abbrev = try std.fmt.allocPrint(arena, "S{d:0>2}", .{n}),
-            .name = try std.fmt.allocPrint(arena, "Club {d}", .{n}),
+            .abbrev = try arena.print("S{d:0>2}", .{n}),
+            .name = try arena.print("Club {d}", .{n}),
         };
     }
     const groups = try arena.alloc(gen.LeagueStandingsGroupsItem, 1);
@@ -4144,14 +4371,14 @@ test "game participant window follows selection" {
         p.* = .{
             .hits = null,
             .errors = null,
-            .abbreviation = try std.fmt.allocPrint(arena, "P{d:0>2}", .{n}),
+            .abbreviation = try arena.print("P{d:0>2}", .{n}),
             .record = null,
             .winner = false,
             .score = "0",
             .home_away = if (i % 2 == 0) "away" else "home",
             .probable = null,
-            .id = try std.fmt.allocPrint(arena, "p{d}", .{n}),
-            .name = try std.fmt.allocPrint(arena, "Club {d}", .{n}),
+            .id = try arena.print("p{d}", .{n}),
+            .name = try arena.print("Club {d}", .{n}),
             .lines = &.{},
         };
     }
@@ -4182,10 +4409,10 @@ test "game participant window follows selection" {
     tui.selected = 9;
     const frame = try tui.buildContentBytesSized(12);
     defer std.testing.allocator.free(frame);
-    // The header always names the away/home pair, so absence is proven
-    // with a scrolled-out middle row instead.
-    try std.testing.expect(std.mem.indexOf(u8, frame, "P05") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frame, "P07") == null);
+    // P01 and P02 appear in the heading. The selected participant must
+    // survive physical clipping, not just the logical scroll window.
+    try std.testing.expect(std.mem.indexOf(u8, frame, "P03") == null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "> P10") != null);
 }
 
 test "goBack at the root leaves the view alone" {
@@ -4319,6 +4546,64 @@ test "narrow terminals clamp the board and collapse the footer" {
     try std.testing.expect(std.mem.indexOf(u8, lastLine(narrow), "q quit") != null);
     try std.testing.expect(std.mem.indexOf(u8, narrow, "standings") == null);
     try std.testing.expect(std.mem.indexOf(u8, narrow, "h/l day") == null);
+}
+
+fn expectFrameFits(frame: []const u8, rows: usize, cols: usize) !void {
+    const clear = "\x1b[2J\x1b[H";
+    try std.testing.expect(std.mem.startsWith(u8, frame, clear));
+    try std.testing.expectEqual(rows, countOccurrences(frame, "\n"));
+    var lines = linesOf(frame[clear.len..]);
+    while (lines.next()) |line| try std.testing.expect(core.art.countCells(line) <= cols);
+    try std.testing.expect(std.mem.endsWith(u8, lastLine(frame), "q quit"));
+}
+
+test "narrow views retain the header, selection and footer without wrapping" {
+    const fixtures = [_]struct { ViewTag, []const u8, []const u8 }{
+        .{ .leagues, canned_leagues, "[leagues]" },
+        .{ .board, canned_board, "[scores]" },
+        .{ .game, pregame_game, "[game]" },
+        .{ .team, canned_team, "[team]" },
+        .{ .standings, canned_standings, "[standings]" },
+    };
+    for (fixtures) |fixture| {
+        const view, const body, const label = fixture;
+        var fake = FakeTransportState{ .body = body };
+        var tui = try Tui.init(std.testing.allocator, flowIo(), fake.asTransport(), "https://example.test", .{ .view = view, .league = "mlb", .target = "1", .date = "2026-09-06" });
+        defer tui.deinit();
+        try tui.loadCurrent();
+        for ([_]usize{ 24, 32, 40, 52, 80 }) |cols| {
+            const frame = try tui.buildContentBytesSizedCols(24, cols);
+            defer std.testing.allocator.free(frame);
+            try expectFrameFits(frame, 24, cols);
+            try std.testing.expect(std.mem.find(u8, frame, label) != null);
+            try std.testing.expect(std.mem.find(u8, frame, "> ") != null);
+            if (view == .board) try std.testing.expect(std.mem.find(u8, frame, "2026-09-06") != null);
+        }
+    }
+}
+
+test "narrow help keeps the second column of keys and close hint visible" {
+    var fake = FakeTransportState{};
+    var tui = try Tui.init(std.testing.allocator, flowIo(), fake.asTransport(), "https://example.test", .{ .view = .leagues, .league = "", .target = "", .date = null });
+    defer tui.deinit();
+    tui.show_help = true;
+    try tui.setError("Could not load the list. Press r to retry.", .{});
+    for ([_]usize{ 24, 40, 65, 66, 80 }) |cols| {
+        const frame = try tui.buildContentBytesSizedCols(24, cols);
+        defer std.testing.allocator.free(frame);
+        try expectFrameFits(frame, 24, cols);
+        for ([_][]const u8{ "k/up", "l/right", "b/esc", "Filter", "SSE", "Quit", "Press ? or b to close." }) |key| {
+            try std.testing.expect(std.mem.find(u8, frame, key) != null);
+        }
+    }
+}
+
+test "viewport clipping preserves color resets and UTF-8 boundaries" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeViewportLine(&out.writer, "\x1b[2m東京ABC\x1b[0m", 5);
+    try writeViewportLine(&out.writer, "filter: Montréal", 12);
+    try std.testing.expectEqualStrings("\x1b[2m東京…\x1b[0m\nfilter: Mon…\n", out.written());
 }
 
 test "short viewports skip mark cards so more games fit" {

@@ -2,13 +2,13 @@
     .name = .sprts_server,
     .version = "0.1.0",
     .fingerprint = 0x953d7b9c90b89096,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sprts_core = .{ .path = "../../packages/core" },
         .espn_client = .{ .path = "../../clients/espn" },
         .zchema = .{
-            .url = "git+https://github.com/h0rv/zchema.git#db677f499d7e807c0bed04b6092a0375bf79aed3",
-            .hash = "zchema-0.0.0-ShyKcdn9AQBJ3yNdS8aWHeeTlbYE4PlYVb7nSGd9AZnb",
+            .url = "git+https://github.com/h0rv/zchema.git#fc8e988ccd70c3009c986d15420e550fddcad3a3",
+            .hash = "zchema-0.2.0-ShyKcZRnBADRhUkc-nlKsn9MsxCxG138kGMhUXdog8WG",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },

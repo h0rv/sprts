@@ -9,8 +9,8 @@
 //! monospace). Letters AND digits both live in the Latin1 file; box
 //! drawing, blocks, and the winner tick ride the Pi file; team-mark art
 //! rows (pure braille U+2800–U+28FF, enforced by the art tests) ride the
-//! braille face. All three advances are 600/1000upm, so even mixed rows
-//! keep one advance. Wiring is NOT done here: `router.zig` owns the
+//! mark face. Text advances are 600/1000em. Art uses 300/1000em so a
+//! 14 by 4 mark is almost square. `router.zig` owns the
 //! `/fonts/` match, `main.zig`/`worker.zig` own the serve arms (the
 //! tour-asset/favicon pattern), and `render.zig` owns the `@font-face`
 //! block in `page_style` via `font_face_css` below.
@@ -20,7 +20,7 @@ const std = @import("std");
 /// Fingerprinted URL paths (sha256 prefix of the file bytes; immutable).
 pub const latin_path = "/fonts/plex-mono-latin1-e8993d94.woff2";
 pub const pi_path = "/fonts/plex-mono-pi-b8002770.woff2";
-pub const braille_path = "/fonts/adwaita-mono-braille-4fa851e7.woff2";
+pub const braille_path = "/fonts/" ++ braille_name;
 
 /// IBM Plex Mono Regular, Latin1 subset (verbatim official IBM split
 /// build): ASCII letters+digits+punctuation, Latin-1, smart quotes.
@@ -28,9 +28,8 @@ pub const latin_woff2 = @embedFile("assets/fonts/plex-mono-latin1-e8993d94.woff2
 /// IBM Plex Mono Regular, Pi subset (verbatim official IBM split build):
 /// box drawing, blocks, winner tick, arrows.
 pub const pi_woff2 = @embedFile("assets/fonts/plex-mono-pi-b8002770.woff2");
-/// Adwaita Mono Regular subset to U+2800–U+28FF (pyftsubset woff2):
-/// the designated braille face for team-mark art rows.
-pub const braille_woff2 = @embedFile("assets/fonts/adwaita-mono-braille-4fa851e7.woff2");
+/// Pixel glyphs generated from the eight dot positions, not team data.
+pub const braille_woff2 = @embedFile("assets/fonts/" ++ braille_name);
 
 pub const content_type = "font/woff2";
 /// Fingerprinted bytes never change under a URL: cache for a year.
@@ -45,7 +44,7 @@ pub const braille_family = "Sprts Braille";
 /// Bare filenames (no `/fonts/` prefix), as carried by the route.
 pub const latin_name = "plex-mono-latin1-e8993d94.woff2";
 pub const pi_name = "plex-mono-pi-b8002770.woff2";
-pub const braille_name = "adwaita-mono-braille-4fa851e7.woff2";
+pub const braille_name = "sprts-marks-bbc46b38.woff2";
 
 /// Route-name to bytes: null when the name is not a known font (the
 /// router answers those as not_found, never as an empty 200).
@@ -58,10 +57,12 @@ pub fn find(name: []const u8) ?[]const u8 {
 
 /// `@font-face` block concatenated into the page `<style>` (see
 /// `render.page_style`). `unicode-range`s are the files' own coverage:
-/// IBM's published split ranges for Latin1/Pi, U+2800–28FF for the
-/// braille subset. `font-display:swap` keeps first paint unblocked.
+/// Mark rows must use the same advance for ASCII padding and braille.
+/// Otherwise variable trailing padding shifts the second team on each row.
 pub const font_face_css =
-    \\@font-face{font-family:"Sprts Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/plex-mono-latin1-e8993d94.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2013-2014,U+2018-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+20AC,U+2122,U+2212,U+FB01-FB02}@font-face{font-family:"Sprts Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/plex-mono-pi-b8002770.woff2") format("woff2");unicode-range:U+03C0,U+0E3F,U+2000-200D,U+2010-2012,U+2015,U+2028-2029,U+202F,U+2032-2033,U+203E,U+205F,U+2070,U+2074-2079,U+2080-2089,U+2113,U+2116,U+2126,U+212E,U+2150-2151,U+2153-215E,U+2190-2199,U+21A9-21AA,U+21B0-21B3,U+21B6-21B7,U+21BA-21BB,U+21C4,U+21C6,U+2202,U+2206,U+220F,U+2211,U+2215,U+2219-221A,U+221E,U+222B,U+2236,U+2248,U+2260,U+2264-2265,U+2400-2421,U+2500-259F,U+25CA,U+2713,U+274C,U+2B0E-2B11,U+3000,U+FEFF,U+FFFD}@font-face{font-family:"Sprts Braille";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/adwaita-mono-braille-4fa851e7.woff2") format("woff2");unicode-range:U+2800-28FF}
+    \\@font-face{font-family:"Sprts Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/plex-mono-latin1-e8993d94.woff2") format("woff2");unicode-range:U+0020-007E,U+00A0-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2013-2014,U+2018-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+20AC,U+2122,U+2212,U+FB01-FB02}@font-face{font-family:"Sprts Mono";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/plex-mono-pi-b8002770.woff2") format("woff2");unicode-range:U+03C0,U+0E3F,U+2000-200D,U+2010-2012,U+2015,U+2028-2029,U+202F,U+2032-2033,U+203E,U+205F,U+2070,U+2074-2079,U+2080-2089,U+2113,U+2116,U+2126,U+212E,U+2150-2151,U+2153-215E,U+2190-2199,U+21A9-21AA,U+21B0-21B3,U+21B6-21B7,U+21BA-21BB,U+21C4,U+21C6,U+2202,U+2206,U+220F,U+2211,U+2215,U+2219-221A,U+221E,U+222B,U+2236,U+2248,U+2260,U+2264-2265,U+2400-2421,U+2500-259F,U+25CA,U+2713,U+274C,U+2B0E-2B11,U+3000,U+FEFF,U+FFFD}@font-face{font-family:"Sprts Braille";font-style:normal;font-weight:400;font-display:swap;src:url("
+++ braille_path ++
+    \\") format("woff2");unicode-range:U+2800-28FF,U+0020}
 ;
 
 test "vendored font bytes are present with pinned content type" {
@@ -96,7 +97,7 @@ test "font-face block names every fingerprinted url with swap and ranges" {
         try std.testing.expect(std.mem.indexOf(u8, font_face_css, path) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, font_face_css, "font-display:swap") != null);
-    try std.testing.expect(std.mem.indexOf(u8, font_face_css, "unicode-range:U+2800-28FF") != null);
+    try std.testing.expect(std.mem.find(u8, font_face_css, "unicode-range:U+2800-28FF,U+0020") != null);
     try std.testing.expect(std.mem.indexOf(u8, font_face_css, "unicode-range:U+0020-007E") != null);
     try std.testing.expect(std.mem.indexOf(u8, font_face_css, "U+2500-259F") != null);
     try std.testing.expect(std.mem.indexOf(u8, font_face_css, "U+2713") != null);

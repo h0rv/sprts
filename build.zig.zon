@@ -2,18 +2,18 @@
     .name = .sprts,
     .version = "0.1.0",
     .fingerprint = 0xc645edd4755df2e6,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sprts_core = .{ .path = "packages/core" },
         .espn_client = .{ .path = "clients/espn" },
         .sprts_client = .{ .path = "clients/sprts" },
         .zchema = .{
-            .url = "git+https://github.com/h0rv/zchema.git#db677f499d7e807c0bed04b6092a0375bf79aed3",
-            .hash = "zchema-0.0.0-ShyKcdn9AQBJ3yNdS8aWHeeTlbYE4PlYVb7nSGd9AZnb",
+            .url = "git+https://github.com/h0rv/zchema.git#fc8e988ccd70c3009c986d15420e550fddcad3a3",
+            .hash = "zchema-0.2.0-ShyKcZRnBADRhUkc-nlKsn9MsxCxG138kGMhUXdog8WG",
         },
         .@"workers-zig" = .{
-            .url = "git+https://github.com/nilslice/workers-zig.git#c82686d8c4c612ce59b4ba197d0054a8546c5738",
-            .hash = "workers_zig-0.1.0-7F3MZK7LBgDTU0y0ejOJpIW1cK2vLCsHl3NSZJ2pDgPd",
+            .url = "git+https://github.com/nilslice/workers-zig.git#af4bd062c7637c02419b8e0c344a583f8d7ff082",
+            .hash = "workers_zig-0.1.0-7F3MZLXMBgCV6lJmVtSrWZdPeacfwF8jDIPm24_IqxVB",
         },
     },
     .paths = .{

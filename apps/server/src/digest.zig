@@ -509,8 +509,7 @@ fn datedHtml(
         try table.writeSeparator(&sep_buf.writer, 50);
         const sep = try sep_buf.toOwnedSlice();
         defer allocator.free(sep);
-        try render.escapeInto(w, std.mem.trimEnd(u8, sep, "\n"));
-        try w.writeByte('\n');
+        try render.writeHtmlRule(w, std.mem.trimEnd(u8, sep, "\n"));
     }
     // Sections render aside, then the first row becomes the page `<h1>`
     // title (the home-HTML shape): tags strip clean, so visible text and

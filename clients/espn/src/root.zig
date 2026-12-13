@@ -47,7 +47,7 @@ pub fn buildSummaryUrl(
     league: []const u8,
     event_id: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/sports/{s}/{s}/summary?event={s}", .{ base_url, sport, league, event_id });
+    return allocator.print("{s}/sports/{s}/{s}/summary?event={s}", .{ base_url, sport, league, event_id });
 }
 
 /// Pure URL builder for the teams list used to resolve an abbreviation to
@@ -58,7 +58,7 @@ pub fn buildTeamsUrl(
     sport: []const u8,
     league: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/sports/{s}/{s}/teams", .{ base_url, sport, league });
+    return allocator.print("{s}/sports/{s}/{s}/teams", .{ base_url, sport, league });
 }
 
 /// Portable fetch result. `body` is owned by the caller-provided arena.
@@ -284,7 +284,7 @@ pub fn buildScheduleUrl(
     team_id: []const u8,
     season: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/sports/{s}/{s}/teams/{s}/schedule?season={s}", .{ base_url, sport, league, team_id, season });
+    return allocator.print("{s}/sports/{s}/{s}/teams/{s}/schedule?season={s}", .{ base_url, sport, league, team_id, season });
 }
 
 test "team URL builders mirror the teams and schedule paths" {
@@ -332,7 +332,7 @@ fn stallThenAnswer(listener_ptr: *std.Io.net.Server, io: std.Io, delay_ms: i64) 
 }
 
 fn timeoutTestUrl(arena: std.mem.Allocator, port: u16) ![]u8 {
-    return std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/sports/baseball/mlb/scoreboard?dates=20260906", .{port});
+    return arena.print("http://127.0.0.1:{d}/sports/baseball/mlb/scoreboard?dates=20260906", .{port});
 }
 
 test "StdTransport fails fast with error.Timeout on a hung upstream" {

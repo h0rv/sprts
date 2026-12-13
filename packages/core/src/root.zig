@@ -3,6 +3,7 @@ pub const detail = @import("detail.zig");
 pub const domain = @import("domain.zig");
 pub const leagues = @import("leagues.zig");
 pub const art = @import("art.zig");
+pub const ink = @import("ink.zig");
 pub const schedule = @import("schedule.zig");
 pub const standings = @import("standings.zig");
 pub const cache = @import("cache.zig");
@@ -18,6 +19,7 @@ test {
     _ = domain;
     _ = leagues;
     _ = art;
+    _ = ink;
     _ = schedule;
     _ = standings;
     _ = cache;
