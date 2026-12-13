@@ -81,13 +81,16 @@ pub const DetailLineup = struct {
 
 pub const DetailScoringPlay = struct {
     period: []const u8,
+    clock: ?[]const u8 = null,
+    team: ?[]const u8 = null,
+    kind: ?[]const u8 = null,
     text: []const u8,
     away_score: []const u8,
     home_score: []const u8,
 
     pub const jsonschema = .{
         .name = "DetailScoringPlay",
-        .description = "One scoring play with the running score afterward.",
+        .description = "One scoring play with the running score afterward. Clock, team abbreviation and scoring type (such as TD or FG) are supplied when known.",
     };
 };
 

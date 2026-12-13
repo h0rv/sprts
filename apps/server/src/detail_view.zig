@@ -301,6 +301,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
     }
     const psec = try vd.participantSection(allocator, game.participants, cols);
     defer vd.freeSection(allocator, psec);
+    try w.writeAll("<span class=\"game-sides\">");
     for (psec.rows, game.participants) |line, entry| {
         const href = if (entry.abbreviation.len > 0)
             try std.fmt.allocPrint(allocator, "/{s}/{s}", .{ game.league, entry.abbreviation })
@@ -309,6 +310,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         defer if (href) |h| allocator.free(h);
         try render.writeHtmlLine(w, allocator, line, cols, if (entry.winner) "win" else null, href);
     }
+    try w.writeAll("</span>");
     if (game.venue) |venue| {
         try w.writeByte('\n');
         if (game.attendance) |crowd| {
@@ -334,10 +336,12 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         try w.writeByte('\n');
         const grid = try vd.lineScoreSection(allocator, game);
         defer vd.freeSection(allocator, grid);
+        try w.writeAll("<span class=\"box-score\">");
         for (grid.rows, 0..) |line, i| {
             const css: ?[]const u8 = if (i == 0) "dim" else if (i - 1 < game.participants.len and game.participants[i - 1].winner) "win" else null;
             try render.writeHtmlLine(w, allocator, line, cols, css, null);
         }
+        try w.writeAll("</span>");
     }
     if (game.situation) |situation| {
         try w.writeByte('\n');
@@ -376,9 +380,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         try render.writeHtmlLine(w, allocator, plays.heading.?, cols, "dim", null);
         for (plays.rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
         if (start > 0) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more (?height={d})", .{ start, game.plays.len });
-            defer allocator.free(more);
-            try render.writeHtmlLine(w, allocator, more, cols, "dim", null);
+            try writeMorePlays(w, allocator, start, game.plays.len, cols);
         }
     } else if (game.scoring_plays.len > 0) {
         try w.writeByte('\n');
@@ -389,9 +391,7 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
         try render.writeHtmlLine(w, allocator, scoring.heading.?, cols, "dim", null);
         for (scoring.rows) |line| try render.writeHtmlLine(w, allocator, line, cols, null, null);
         if (start > 0) {
-            const more = try std.fmt.allocPrint(allocator, "+{d} more (?height={d})", .{ start, game.scoring_plays.len });
-            defer allocator.free(more);
-            try render.writeHtmlLine(w, allocator, more, cols, "dim", null);
+            try writeMorePlays(w, allocator, start, game.scoring_plays.len, cols);
         }
     }
     if (game.pitches.len > 0) {
@@ -464,6 +464,14 @@ pub fn detailHtmlMtime(allocator: std.mem.Allocator, game: detail.GameDetail, wi
     try w.print("<a href=\"/api/v1/{s}/{s}\">json</a>", .{ game.league, game.id });
     try render.closePageWithNav(w);
     return out.toOwnedSlice();
+}
+
+fn writeMorePlays(w: *std.Io.Writer, allocator: std.mem.Allocator, remaining: usize, count: usize, cols: usize) !void {
+    const more = try allocator.print("+{d} more (?height={d})", .{ remaining, count });
+    defer allocator.free(more);
+    const href = try allocator.print("?height={d}&format=html", .{count});
+    defer allocator.free(href);
+    try render.writeHtmlLine(w, allocator, more, cols, "dim", href);
 }
 
 fn hasProbables(game: detail.GameDetail) bool {
@@ -1976,6 +1984,23 @@ test "family mlb renders every supported section in text and HTML" {
     try std.testing.expect(std.mem.indexOf(u8, page, "TV: ESPN &amp; &lt;Deportes&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<Deportes>") == null);
     try expectDetailParity(game);
+}
+
+test "football clocks, teams and scoring types align with wrapped descriptions" {
+    var game = familyNfl();
+    game.scoring_plays = &.{
+        .{ .period = "Q4", .clock = "11:01", .team = "PHI", .kind = "FG", .text = "Jake Elliott 25 Yd Field Goal", .away_score = "38", .home_score = "27" },
+        .{ .period = "Q4", .clock = "3:29", .team = "ARI", .kind = "TD", .text = "Reggie Virgil 91 Yd pass from Kedon Slovis (Two-Point Pass Conversion Failed)", .away_score = "38", .home_score = "36" },
+    };
+    const body = try renderText(std.testing.allocator, game, false, null, null);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "Q4 11:01 38-27 PHI FG Jake Elliott") != null);
+    try std.testing.expect(std.mem.find(u8, body, "Q4  3:29 38-36 ARI TD Reggie Virgil") != null);
+    try std.testing.expect(std.mem.find(u8, body, "Failed)") != null);
+    try expectDetailParity(game);
+    const page = try detailHtml(std.testing.allocator, game, null, 1);
+    defer std.testing.allocator.free(page);
+    try std.testing.expect(std.mem.find(u8, page, "href=\"?height=2&amp;format=html\"") != null);
 }
 
 test "family nfl renders quarters, leaders, and venue in text and HTML" {

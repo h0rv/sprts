@@ -26,10 +26,14 @@ pub const ErrorBody = gen.ErrorBody;
 
 pub const listLeagues = gen.listLeagues;
 pub const getAll = gen.getAll;
-pub const getScoreboard = gen.getScoreboard;
 pub const getGame = gen.getGame;
 pub const getTeam = gen.getTeam;
 pub const getStandings = gen.getStandings;
+
+/// Preserve the original call signature. Use gen.getScoreboard to also set seasontype.
+pub fn getScoreboard(client: *Client, league: []const u8, date: ?[]const u8, stream: ?[]const u8, week: ?i64) !Owned(Scoreboard) {
+    return gen.getScoreboard(client, league, date, stream, week, null);
+}
 
 /// Production base URL (host only: generated paths already carry the
 /// `/api/v1` prefix). Overridable per client via `withBaseUrl`; the CLI
@@ -45,7 +49,7 @@ pub fn initClient(allocator: std.mem.Allocator, io: std.Io) Client {
 
 /// Pure URL builder for `listLeagues`: `{base}/api/v1/leagues`.
 pub fn buildLeaguesUrl(allocator: std.mem.Allocator, base_url: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/api/v1/leagues", .{base_url});
+    return allocator.print("{s}/api/v1/leagues", .{base_url});
 }
 
 /// Pure URL builder for `getAll`: `{base}/api/v1/all[?date=]`.
@@ -84,7 +88,7 @@ pub fn buildGameUrl(
     league: []const u8,
     id: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/api/v1/{s}/{s}", .{ base_url, league, id });
+    return allocator.print("{s}/api/v1/{s}/{s}", .{ base_url, league, id });
 }
 
 /// Pure URL builder for `getTeam`: `{base}/api/v1/{league}/{abbr}`.
@@ -94,7 +98,7 @@ pub fn buildTeamUrl(
     league: []const u8,
     abbr: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/api/v1/{s}/{s}", .{ base_url, league, abbr });
+    return allocator.print("{s}/api/v1/{s}/{s}", .{ base_url, league, abbr });
 }
 
 /// Pure URL builder for `getStandings`: `{base}/api/v1/{league}/standings`.
@@ -103,7 +107,7 @@ pub fn buildStandingsUrl(
     base_url: []const u8,
     league: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/api/v1/{s}/standings", .{ base_url, league });
+    return allocator.print("{s}/api/v1/{s}/standings", .{ base_url, league });
 }
 
 /// Portable fetch result. `body` is owned by the caller-provided arena.
@@ -141,7 +145,6 @@ pub const default_headers: []const std.http.Header = &.{.{ .name = "accept", .va
 /// its URL with the matching builder, fetches over `transport`, and parses
 /// the body with the generated `parseRawResponse` (non-2xx surfaces as
 /// `.api_error`, bad JSON as `.parse_error`).
-
 pub fn fetchLeagues(
     arena: std.mem.Allocator,
     transport: HttpTransport,
@@ -274,12 +277,11 @@ test "scoreboard and digest builders carry date and week" {
     try std.testing.expectEqualStrings("https://sprts.horv.co/api/v1/all", all_bare);
 }
 
-test "generated output keeps the six operation IDs" {
-    // Drift guard: regenerating from /openapi.json must keep the six
-    // operations the wrapper (builders + fetch fns) is written against.
+test "generated output keeps the API operation IDs" {
     const source = @embedFile("generated.zig");
     for ([_][]const u8{
         "pub fn listLeagues",
+        "pub fn listTeams",
         "pub fn getAll",
         "pub fn getScoreboard",
         "pub fn getGame",
@@ -298,6 +300,14 @@ test "initClient defaults to the production base URL" {
     try std.testing.expectEqualStrings(default_base_url, client.base_url);
     client.withBaseUrl("http://localhost:8080");
     try std.testing.expectEqualStrings("http://localhost:8080", client.base_url);
+}
+
+test "getScoreboard keeps the original five arguments" {
+    var client = initClient(std.testing.allocator, std.testing.io);
+    defer client.deinit();
+    // Exercise the generated path and query builder, but stop before HTTP.
+    client.withBaseUrl("");
+    try std.testing.expectError(error.InvalidFormat, getScoreboard(&client, "nfl", null, null, 2));
 }
 
 const FakeTransportState = struct {
@@ -336,6 +346,40 @@ test "fetchScoreboard parses canned JSON without network" {
         },
         else => return error.ExpectedOk,
     }
+}
+
+test "fetchGame reads football scoring metadata and accepts older scoring plays" {
+    const canned =
+        \\{"schema_version":"1","id":"1","league":"nfl","league_name":"NFL","date":"2026-09-06","state":"in","status":"Q2",
+        \\"series":null,"venue":null,"attendance":null,"situation":null,"participants":[],"team_stats":[],"lineups":[],"decisions":[],"leaders":[],
+        \\"scoring_plays":[
+        \\{"period":"Q1","clock":"8:25","team":"SEA","kind":"TD","text":"Touchdown","away_score":"6","home_score":"0"},
+        \\{"period":"Q1","text":"Extra point","away_score":"7","home_score":"0"},
+        \\{"period":"Q2","clock":null,"team":"SF","kind":"FG","text":"Field goal","away_score":"7","home_score":"3"}]}
+    ;
+    var fake = FakeTransportState{ .body = canned };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var result = try fetchGame(arena.allocator(), fake.asTransport(), "https://example.test", "nfl", "1");
+    defer result.deinit();
+    try std.testing.expect(result == .ok);
+    const game = result.ok.value();
+    try std.testing.expectEqual(0, game.plays.len);
+    try std.testing.expectEqual(3, game.scoring_plays.len);
+    const td, const legacy, const fg = game.scoring_plays[0..3].*;
+    try std.testing.expectEqualStrings("8:25", td.clock.?);
+    try std.testing.expectEqualStrings("SEA", td.team.?);
+    try std.testing.expectEqualStrings("TD", td.kind.?);
+    try std.testing.expect(legacy.clock == null and legacy.team == null and legacy.kind == null);
+    try std.testing.expect(fg.clock == null);
+    try std.testing.expectEqualStrings("SF", fg.team.?);
+    try std.testing.expectEqualStrings("FG", fg.kind.?);
+}
+
+test "scoring plays still require the original score fields" {
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(gen.DetailGameScoringPlaysItem, std.testing.allocator,
+        \\{"period":"Q1","text":"Touchdown","away_score":"6"}
+    , .{}));
 }
 
 test "fetchLeagues surfaces api_error on non-200" {

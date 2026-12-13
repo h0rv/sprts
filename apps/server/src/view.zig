@@ -374,6 +374,9 @@ pub fn leadersLines(
 /// trailing value right. No space means the whole string is the label.
 pub fn splitValue(s: []const u8) struct { label: []const u8, value: []const u8 } {
     const at = std.mem.lastIndexOfScalar(u8, s, ' ') orelse return .{ .label = s, .value = "" };
+    // Multi-stat leader lines already have inline values. Pulling the
+    // last unit out of '3 TD, 1 INT' strands it at the opposite edge.
+    if (at + 1 < s.len and std.mem.find(u8, s, ", ") != null and std.ascii.isAlphabetic(s[at + 1])) return .{ .label = s, .value = "" };
     return .{ .label = s[0..at], .value = s[at + 1 ..] };
 }
 
@@ -416,9 +419,15 @@ pub fn keyValueLines(allocator: std.mem.Allocator, items: []const []const u8, to
 pub fn scoringLines(allocator: std.mem.Allocator, plays: []const detail.DetailScoringPlay, total: usize) ![][]u8 {
     var period_w: usize = 0;
     var score_w: usize = 0;
+    var clock_w: usize = 0;
+    var team_w: usize = 0;
+    var kind_w: usize = 0;
     for (plays) |play| {
         period_w = @max(period_w, table.textCells(play.period));
         score_w = @max(score_w, table.textCells(play.away_score) + 1 + table.textCells(play.home_score));
+        clock_w = @max(clock_w, @min(5, table.textCells(play.clock orelse "")));
+        team_w = @max(team_w, @min(8, table.textCells(play.team orelse "")));
+        kind_w = @max(kind_w, @min(5, table.textCells(play.kind orelse "")));
     }
     period_w = @min(period_w, 14);
     score_w = @min(score_w, 9);
@@ -437,24 +446,36 @@ pub fn scoringLines(allocator: std.mem.Allocator, plays: []const detail.DetailSc
         defer prefix.deinit();
         try table.writeCell(&prefix.writer, play.period, period_w, null, false);
         try prefix.writer.writeByte(' ');
+        if (clock_w > 0) {
+            try table.writeCellRight(&prefix.writer, play.clock orelse "", clock_w, null, false);
+            try prefix.writer.writeByte(' ');
+        }
         try table.writeCell(&prefix.writer, score, score_w, null, false);
         try prefix.writer.writeByte(' ');
-        const head = try prefix.toOwnedSlice();
-        defer allocator.free(head);
-        const text_w = total -| period_w -| 1 -| score_w -| 1;
+        if (team_w > 0) {
+            try table.writeCell(&prefix.writer, play.team orelse "", team_w, null, false);
+            try prefix.writer.writeByte(' ');
+        }
+        if (kind_w > 0) {
+            try table.writeCell(&prefix.writer, play.kind orelse "", kind_w, null, false);
+            try prefix.writer.writeByte(' ');
+        }
+        const head = prefix.written();
+        const prefix_width = table.textCells(head);
+        const text_w = total -| prefix_width;
         const wrapped = try table.wrapLines(allocator, play.text, text_w);
         defer freeLines(allocator, wrapped);
         if (wrapped.len == 0) {
             try out.append(allocator, try allocator.dupe(u8, std.mem.trimEnd(u8, head, " ")));
             continue;
         }
-        const indent = try allocator.alloc(u8, head.len);
+        const indent = try allocator.alloc(u8, prefix_width);
         defer allocator.free(indent);
         @memset(indent, ' ');
         for (wrapped, 0..) |row, i| {
-            const line = try std.fmt.allocPrint(allocator, "{s}{s}", .{ if (i == 0) head else indent, row });
-            defer allocator.free(line);
-            try out.append(allocator, try allocator.dupe(u8, std.mem.trimEnd(u8, line, " ")));
+            const line = try allocator.print("{s}{s}", .{ if (i == 0) head else indent, std.mem.trimEnd(u8, row, " ") });
+            errdefer allocator.free(line);
+            try out.append(allocator, line);
         }
     }
     return out.toOwnedSlice(allocator);
@@ -1359,7 +1380,11 @@ fn homeDuelLine(
 /// game name. Returns null for nothing to show.
 pub fn homeGameLine(allocator: std.mem.Allocator, league: *const core.leagues.League, game: domain.Game, slug_w: usize, abbr_w: usize) !?[]u8 {
     if (game.participants.len == 2) {
-        const away, const home_team = orderedSides(game);
+        var sides = orderedSides(game);
+        if (std.mem.eql(u8, game.state, "pre")) {
+            for (&sides) |*side| side.score = "";
+        }
+        const away, const home_team = sides;
         const date_part = homeSplitStatus(homeShortStatus(game.status));
         // The four duel middles (column duel, single-abbr sides, bare
         // names, score-only columns) share one composer; only the middle
@@ -1385,11 +1410,7 @@ pub fn homeGameLine(allocator: std.mem.Allocator, league: *const core.leagues.Le
         try tail_buf.writer.writeAll(" @ ");
         try tail_buf.writer.writeAll(home_team.abbreviation);
         try tail_buf.writer.writeAll("  ");
-        const tail_part = homeSplitStatus(homeShortStatus(game.status));
-        const tail_date = tail_part.date;
-        const tail_rest = tail_part.rest;
-        try table.writeCell(&tail_buf.writer, tail_date, 5, null, false);
-        try tail_buf.writer.writeAll(tail_rest);
+        try writeHomeTime(allocator, &tail_buf.writer, date_part.date, date_part.rest);
         return try tail_buf.toOwnedSlice();
     }
     if (!hasHomeRow(game)) return null;
@@ -1400,10 +1421,7 @@ pub fn homeGameLine(allocator: std.mem.Allocator, league: *const core.leagues.Le
     try name_buf.writer.writeAll(game.name);
     try name_buf.writer.writeAll("  ");
     const name_part = homeSplitStatus(homeShortStatus(game.status));
-    const name_date = name_part.date;
-    const name_rest = name_part.rest;
-    try table.writeCell(&name_buf.writer, name_date, 5, null, false);
-    try name_buf.writer.writeAll(name_rest);
+    try writeHomeTime(allocator, &name_buf.writer, name_part.date, name_part.rest);
     return try name_buf.toOwnedSlice();
 }
 
@@ -1431,10 +1449,33 @@ pub fn homeSplitStatus(status: []const u8) struct { date: []const u8, rest: []co
 /// in the same rhythm without repeating the separators.
 pub fn homeGameTail(allocator: std.mem.Allocator, w: *std.Io.Writer, date: []const u8, rest: []const u8) !void {
     try w.writeAll("  ");
-    try table.writeCell(w, date, 5, null, false);
+    try writeHomeTime(allocator, w, date, rest);
+}
+
+fn writeHomeTime(allocator: std.mem.Allocator, w: *std.Io.Writer, date: []const u8, rest: []const u8) !void {
+    // A full M/D like 12/13 needs five columns plus a gap before kickoff.
+    try table.writeCell(w, date, if (date.len == 5) 6 else 5, null, false);
     const norm = try tz.normalizeEastern(allocator, rest);
     defer allocator.free(norm);
     try w.writeAll(norm);
+}
+
+test "scheduled games leave room between a December date and kickoff" {
+    const game: domain.Game = .{
+        .id = "1",
+        .name = "KC at CIN",
+        .starts_at = "2026-12-13T18:00Z",
+        .state = "pre",
+        .status = "12/13 - 1:00 PM EST",
+        .participants = &.{
+            .{ .id = "1", .name = "Chiefs", .abbreviation = "KC", .score = "0", .winner = false },
+            .{ .id = "2", .name = "Bengals", .abbreviation = "CIN", .score = "0", .winner = false },
+        },
+    };
+    const row = (try homeGameLine(std.testing.allocator, core.leagues.find("nfl").?, game, 3, 3)).?;
+    defer std.testing.allocator.free(row);
+    try std.testing.expect(std.mem.endsWith(u8, row, "12/13 1:00 PM ET"));
+    try std.testing.expect(std.mem.find(u8, row, "0 @") == null);
 }
 
 /// Short status: strip a leading `YYYY-` year prefix (`2026-09-08`
