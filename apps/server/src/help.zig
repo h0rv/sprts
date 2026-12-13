@@ -242,7 +242,9 @@ fn htmlHelp(arena: std.mem.Allocator, route: router.HelpRoute) ![]u8 {
     errdefer out.deinit();
     const w = &out.writer;
     try render.pageHead(w, "sprts help");
+    try w.writeAll("<span class=\"help-copy\">");
     try render.writeEscapedBodyH1(w, body);
+    try w.writeAll("</span>");
     try w.writeAll("</pre><nav><a href=\"/\">leagues</a><a href=\"/openapi.json\">spec</a>");
     try render.closePageWithNav(w);
     return out.toOwnedSlice();

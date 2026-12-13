@@ -157,7 +157,9 @@ pub fn textWithZoneArt(allocator: std.mem.Allocator, board: domain.Scoreboard, c
             try table.writeLine(w, game.name, cols, null, color);
         }
         for (game.participants) |participant| {
-            const line = try view.scoreParticipantLine(allocator, participant, cols);
+            var side = participant;
+            if (std.mem.eql(u8, game.state, "pre")) side.score = "";
+            const line = try view.scoreParticipantLine(allocator, side, cols);
             defer allocator.free(line);
             if (color and participant.winner) try w.writeAll("\x1b[32m");
             try w.writeAll(line);
@@ -246,11 +248,7 @@ fn colorize(w: *std.Io.Writer, code: []const u8, s: []const u8, enabled: bool) !
 /// below keeps its dim color while the banner stays plaintext. Shown on
 /// both text homes above the heading (quiet mode skips it with the rest
 /// of the header chrome); HTML and JSON never see it.
-pub const text_home_banner_small: []const u8 =
-    \\▄▄  ▄▄▄ ▄▄▄ ▄█▄ ▄▄
-    \\▀██ █▄█ █    █▄ ▀██
-    \\    ▀
-++ "\n";
+pub const text_home_banner_small: []const u8 = core.art.wordmark;
 
 test "text homes show the block sprts wordmark above the heading" {
     // The compact banner itself: half-block rows, ragged within 26 cells,
@@ -872,8 +870,7 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
             continue;
         }
         if (table.isRuleLine(line)) {
-            try escapeInto(w, line);
-            try w.writeByte('\n');
+            try writeHtmlRule(w, line);
             if (current != null and game_idx >= shown) {
                 // No more game slots: the next row is the `+N more`
                 // trailer, not a new game.
@@ -924,7 +921,9 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
                 part_pos = 0;
                 name_linked = false;
                 game_idx += 1;
+                if (gameIsLive(game.*)) try w.writeAll("<span class=\"live\">");
                 try writeGameStatusRow(w, allocator, board.league, board.date, game, line, true);
+                if (gameIsLive(game.*)) try w.writeAll("</span>");
                 continue;
             }
             // `+N more` trailer or the empty-schedule note.
@@ -935,6 +934,14 @@ pub fn writeLinkedScoreboard(w: *std.Io.Writer, allocator: std.mem.Allocator, bo
         }
         if (current) |gi| {
             const game = &board.games[gi];
+            // The browser already links the status and team names. Keep the
+            // terminal pointer in the text representation, not on screen.
+            if (std.mem.startsWith(u8, line, "game: /") and (name_linked or (game.participants.len > 0 and part_pos >= game.participants.len))) {
+                try w.writeAll("<span class=\"terminal-path\">");
+                try escapeInto(w, line);
+                try w.writeAll("\n</span>");
+                continue;
+            }
             // TV broadcaster line (`TV: {network}`, emitted by
             // `textWithZoneArt` after the art rows): plain escaped text,
             // never a link. It always follows every participant row, so
@@ -1191,13 +1198,14 @@ fn containsBraille(line: []const u8) bool {
 /// Link-free and cursor-free by construction, and `aria-hidden` so
 /// assistive tech skips the braille (the sr-only game summaries after
 /// `</pre>` carry the same game instead).
-fn writeColorArtRow(
+pub fn writeColorArtRow(
     w: *std.Io.Writer,
     color_line: []const u8,
 ) !void {
     try w.writeAll("<span aria-hidden=\"true\">");
     try table.writeArtLineHtml(w, color_line, &htmlEscapeByte);
-    try w.writeAll("</span>\n");
+    // A newline outside the block creates an extra blank row in <pre>.
+    try w.writeAll("\n</span>");
 }
 
 /// One-byte HTML escaper for `table.writeArtLineHtml`: escape `&<>"'`,
@@ -1263,6 +1271,14 @@ pub fn writeHtmlH1(w: *std.Io.Writer, allocator: std.mem.Allocator, s: []const u
     try w.writeAll("</h1>\n");
 }
 
+/// Keep the text separator for copy/paste, but draw a single thin rule
+/// that fits the column even when a client requests a wider text board.
+pub fn writeHtmlRule(w: *std.Io.Writer, line: []const u8) !void {
+    try w.writeAll("<span class=\"rule\">");
+    try escapeInto(w, line);
+    try w.writeAll("</span>\n");
+}
+
 /// Escape a whole text body blob with its first line wrapped as the page
 /// `<h1>` title (help, standings, digest share this shape). The tags strip
 /// clean, so `<pre>` visible text never changes.
@@ -1271,7 +1287,14 @@ pub fn writeEscapedBodyH1(w: *std.Io.Writer, body: []const u8) !void {
         try w.writeAll(h1_open);
         try escapeInto(w, body[0..nl]);
         try w.writeAll("</h1>\n");
-        try escapeInto(w, body[nl + 1 ..]);
+        const rest = body[nl + 1 ..];
+        if (std.mem.indexOfScalar(u8, rest, '\n')) |end| {
+            if (table.isRuleLine(rest[0..end])) {
+                try writeHtmlRule(w, rest[0..end]);
+                return escapeInto(w, rest[end + 1 ..]);
+            }
+        }
+        try escapeInto(w, rest);
     } else if (body.len > 0) {
         try w.writeAll(h1_open);
         try escapeInto(w, body);
@@ -2108,7 +2131,7 @@ test "web accessibility: names, focus, art, targets, live, headings, links" {
     try std.testing.expect(std.mem.indexOf(u8, page, "Top 7th") != null);
 
     // 5. Nav links get touch-sized padding (never min-height chrome).
-    try std.testing.expect(std.mem.indexOf(u8, page_style, "nav a{margin-right:16px;padding:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, "nav a{padding:12px 0;") != null);
     try std.testing.expect(std.mem.indexOf(u8, page_style, "min-height:44px") == null);
 
     // 6. Live state never rides on color alone: bold plus a
@@ -2482,9 +2505,14 @@ test "braille art rows keep a line-height-1 block span rule in the page style" {
     // Color art rows render as `<span aria-hidden="true">` blocks (see
     // `writeColorArtRow`); the page style must pin those spans to
     // `display:block` + `line-height:1` with the designated braille face
-    // first (self-hosted Adwaita Mono braille subset, uniform advance)
+    // first (self-hosted pixel face, uniform advance)
     // and no kerning/ligatures, so braille cells never drift apart.
-    // (Wrapping plain mono art rows in spans is explicitly deferred.)
+    // Art spans include the newline so adjacent rows have no blank line box.
+    var rows: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer rows.deinit();
+    try writeColorArtRow(&rows.writer, "⣿");
+    try writeColorArtRow(&rows.writer, "⠇");
+    try std.testing.expect(std.mem.indexOf(u8, rows.written(), "⣿\n</span><span aria-hidden=\"true\">⠇\n</span>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page_style, "pre span[aria-hidden=\"true\"]{display:block;line-height:1;") != null);
     try std.testing.expect(std.mem.indexOf(u8, page_style, "font-family:\"Sprts Braille\",\"Sprts Mono\",ui-monospace,SFMono-Regular,Menlo,Consolas,\"DejaVu Sans Mono\",monospace;") != null);
     try std.testing.expect(std.mem.indexOf(u8, page_style, "font-kerning:none;font-variant-ligatures:none") != null);

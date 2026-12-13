@@ -1,9 +1,14 @@
-:root{--bg:#151515;--ink:#efefed;--muted:#aaa9a5;--link:#afcaff;--live:#ff8975;--up:#c3c4be;--win:#93cfaa;--line:#353535;--hover:#212121;color-scheme:dark}
-html[data-theme="light"]{--bg:#fdfdfb;--ink:#20201f;--muted:#6a6965;--link:#2054af;--live:#b53521;--up:#535450;--win:#146239;--line:#dededb;--hover:#f3f3f0;color-scheme:light}
+:root{--bg:#151515;--ink:#efefed;--muted:#aaa9a5;--link:#afcaff;--live:#ff8975;--up:#e9c77d;--win:#93cfaa;--line:#353535;--hover:#212121;color-scheme:dark}
+html[data-theme="light"]{--bg:#fdfdfb;--ink:#20201f;--muted:#6a6965;--link:#2054af;--live:#b53521;--up:#805600;--win:#146239;--line:#dededb;--hover:#f3f3f0;color-scheme:light}
 html,body{margin:0;background:var(--bg);color:var(--ink)}
-main{max-width:520px;margin:auto;padding:clamp(24px,5vw,64px) 20px}
+main{max-width:520px;margin:auto;padding:clamp(24px,5vw,64px) 20px;container-type:inline-size}
 pre{margin:0;font:16px/1.5 "Sprts Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;white-space:pre-wrap;word-wrap:break-word;font-kerning:none;font-variant-ligatures:none}
-pre span[aria-hidden="true"]{display:block;line-height:1;letter-spacing:0;word-spacing:0;white-space:pre;font-family:"Sprts Braille","Sprts Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-kerning:none;font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
+pre span[aria-hidden="true"]{display:block;line-height:1;font-size:20px;padding-inline:6px;letter-spacing:0;word-spacing:0;white-space:pre;font-family:"Sprts Braille","Sprts Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-kerning:none;font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
+/* Space around the whole mark, never between its rows. */
+pre span[aria-hidden="true"]{margin-top:14px}
+pre span[aria-hidden="true"]+span[aria-hidden="true"]{margin-top:0}
+pre span[aria-hidden="true"]:not(:has(+span[aria-hidden="true"])){margin-bottom:14px}
+html[data-theme="dark"] pre span[aria-hidden="true"]{filter:brightness(1.35)}
 a{color:var(--link);text-underline-offset:.2em}
 pre a{color:var(--link);font-weight:bold;text-decoration:none}
 pre a:hover{text-decoration:underline;text-underline-offset:2px}
@@ -17,16 +22,31 @@ a:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 .logo-home svg{display:block;width:114px;height:30px}
 .logo-home:hover{color:var(--link)}
 h1{margin:0;padding:0;font:inherit}
-pre>h1{font-weight:bold}
+pre>h1{font-size:clamp(14px,3.8cqw,16px);letter-spacing:normal;font-weight:bold}
+pre>h1 .dim{color:inherit}
+/* Fit the default 52 terminal columns to the content box. Leave ordinary
+   prose, the home grid and artwork at their natural letter spacing. */
+pre:has(.rule,.box-score){font-size:clamp(11px,3.45cqw,16px);letter-spacing:min(0px,calc(100cqw / 52.5 - 1ch));line-height:1.65}
+.rule{display:inline-block;vertical-align:middle;white-space:nowrap;overflow:hidden;width:100%;height:1px;background:var(--line);color:transparent}
+pre:not(:has(.daily)) a{color:var(--link);font-weight:normal}
+pre:not(:has(.daily)) .live a{color:inherit}
+pre:not(:has(.daily)) a:hover{color:var(--link)}
+pre:not(:has(.daily)) a[rel]{color:var(--muted)}
+pre a[id^="game-"]{line-height:1.95}
+pre .terminal-path{display:none}
+.help-copy{white-space:pre-line;letter-spacing:normal}
+.box-score{white-space:pre;display:block;overflow:auto}
+.fresh{margin-top:12px}
 nav,.fresh,.command{font:13px/1.5 "Sprts Mono",ui-monospace,monospace;color:var(--muted)}
-nav{display:flex;flex-wrap:wrap;margin-top:18px;border-top:1px solid var(--line)}
-nav a{margin-right:16px;padding:12px 2px;text-decoration:none;color:inherit}
+nav{display:flex;flex-wrap:wrap;column-gap:16px;margin-top:18px;border-top:1px solid var(--line)}
+nav a{padding:12px 0;text-decoration:none;color:inherit}
+nav:has(>a:nth-child(5)){font-size:clamp(11px,3.45cqw,13px);column-gap:2.4cqw}
 nav a:hover{color:var(--link);text-decoration:underline}
 nav .theme-toggle{margin-left:auto;margin-right:0}
 .command{display:block;margin-top:24px;overflow-wrap:anywhere}
 .daily{display:block;white-space:normal}
 .dates{display:flex;align-items:center;justify-content:space-between;border-block:1px solid var(--line);font-size:14px}
-.dates a{padding:12px 0;color:var(--muted);font-weight:normal}
+.dates a{padding:12px 0;color:var(--link);font-weight:normal}
 .section{display:flex;align-items:center;gap:14px;margin:28px 0 8px;font:500 14px/1.5 system-ui,sans-serif}
 .section::after{content:"";height:1px;flex:1;background:var(--line)}
 .section .live::before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin:0 7px 2px 0}
@@ -34,7 +54,9 @@ nav .theme-toggle{margin-left:auto;margin-right:0}
 .scoreline:hover,.scoreline:focus-within,.league-link:hover{background:var(--hover)}
 .scoreline>a{color:var(--muted);margin:-5px 0 -5px auto;padding:5px 0;font-size:.94em;font-weight:normal;text-align:right;min-width:10ch}
 .matchup{white-space:pre-wrap}
-.matchup a{display:inline-block;min-width:3ch;color:var(--ink);font-weight:normal}
+.matchup a{display:inline-block;min-width:4ch;color:var(--ink);font-weight:bold}
+.matchup strong{color:var(--win)}
+.scoreline:has(.live) .matchup{color:var(--live)}
 .slug{display:none}
 .scoreline:has(.live) .slug{display:inline-block;min-width:6ch;color:var(--muted);font-size:.88em}
 .event{line-height:1.5;overflow-wrap:anywhere}
@@ -49,6 +71,7 @@ nav .theme-toggle{margin-left:auto;margin-right:0}
  .logo-home{width:95px;height:25px;margin-bottom:12px}.logo-home svg{width:95px;height:25px}
  .scoreline{padding:8px 0}.scoreline>a{margin-block:-8px;padding-block:8px}
  .dates,.section{font-size:13px}.section{margin-top:22px}
- nav a{margin-right:12px}.command{font-size:12px}
+ nav{column-gap:12px}.command{font-size:12px}
 }
+@media(max-width:350px){main{padding-inline:12px}}
 @media(prefers-contrast:more){.live{font-weight:900;text-decoration:underline}}

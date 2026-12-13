@@ -234,11 +234,7 @@ pub fn teamHtmlArt(allocator: std.mem.Allocator, view: schedule.TeamView, league
         var lines = std.mem.splitScalar(u8, mark, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
-            // Decorative logo: hidden from assistive tech (the header
-            // below names the team), never a link.
-            try w.writeAll("<span aria-hidden=\"true\">");
-            try table.writeArtLineHtml(w, line, escapeByte);
-            try w.writeAll("</span>\n");
+            try render.writeColorArtRow(w, line);
         }
         try w.writeByte('\n');
     }
@@ -425,19 +421,6 @@ fn teamGameHtml(allocator: std.mem.Allocator, w: *std.Io.Writer, league: []const
 /// Wrapper with art on: existing callers keep rendering exactly as before.
 pub fn teamHtml(allocator: std.mem.Allocator, view: schedule.TeamView, league_slug: []const u8, width: ?u16, height: ?u16) ![]u8 {
     return teamHtmlArt(allocator, view, league_slug, width, height, true);
-}
-
-/// One-byte HTML escaper for `table.writeArtLineHtml`: escape `&<>"'`,
-/// pass glyph bytes through. Mirrors `render.escapeInto` per byte.
-fn escapeByte(w: *std.Io.Writer, b: u8) !void {
-    switch (b) {
-        '&' => try w.writeAll("&amp;"),
-        '<' => try w.writeAll("&lt;"),
-        '>' => try w.writeAll("&gt;"),
-        '"' => try w.writeAll("&quot;"),
-        '\'' => try w.writeAll("&#39;"),
-        else => try w.writeByte(b),
-    }
 }
 
 /// Flagged-day section title: `Today:` on today's page, `On M/D:` on an

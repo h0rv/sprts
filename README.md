@@ -148,9 +148,11 @@ mise run generate:espn
 
 `mise run check` builds and tests every package. Scores come from ESPN through a generated client, so regenerate it after the OpenAPI file changes. See `AGENTS.md` for the full notes.
 
+With Chrome installed, run `mise exec -- npm ci` and `mise exec -- npm run check:layout` to check the browser views and logo spacing at five widths. This uses local fixtures.
+
 ### Team art
 
-Each league has one file in `packages/core/src/art/`. Zig embeds the marks at build time. Run `tools/generate-art --check` to check the bundles and their index offline. To test image conversion without fetching logos, run `uv run --with pillow --with pytest pytest -q tools/test_art_convert.py`.
+Each league with team art has one file in `packages/core/src/art/`. Teams share a copy only when all three sizes match in both color and monochrome. Zig embeds the marks at build time, so the server and CLI need no logo downloads. Run `tools/generate-art --check` to check the bundles and their index offline. To test image conversion without fetching logos, run `uv run --with pillow --with pytest pytest -q tools/test_art_convert.py`.
 
 ## License
 
