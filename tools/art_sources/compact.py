@@ -10,6 +10,26 @@ if TYPE_CHECKING:
 # One character per dot at scoreboard size. Keep the navy parts of the
 # bear open and draw the white facemask separately from the orange shell.
 MARKS = {
+    # At terminal sizes the individual stars turn into stray strokes.
+    # Keep their ring, but draw it as evenly spaced blue dots.
+    ("nba", "PHI"): (
+        "      bb bb",
+        "    bb     bb",
+        "   b         b",
+        "   b         b",
+        "    bb     bb",
+        "      bb bb",
+        "                   bbbbbb",
+        "  rr         rr  bbbbbbbbbb",
+        "  rrrrrrrrrrrr  bbbbb   bbb",
+        "  rrrrrrrrrrr  bbbbb     b",
+        "  rrrr   rrr   bbbbb",
+        "       rrrr    bbbbbbbbbbbb",
+        "      rrrrr    bbbbb   bbbbb",
+        "     rrrrrr    bbbbb   bbbbb",
+        "    rrrrrr      bbbbbbbbbbb",
+        "    rrrrr        bbbbbbbbb",
+    ),
     ("nfl", "CHI"): (
         "        ####    ####",
         "  ######  ########  ######",
@@ -52,7 +72,12 @@ MARKS = {
 def images(rows: tuple[str, ...]) -> tuple[PillowImage, PillowImage]:
     from PIL import Image, ImageOps
 
-    ink = {"#": (255, 95, 0, 255), ".": (198, 198, 198, 255)}
+    ink = {
+        "#": (255, 95, 0, 255),
+        ".": (198, 198, 198, 255),
+        "r": (215, 0, 0, 255),
+        "b": (0, 95, 175, 255),
+    }
     image = Image.new("RGBA", (28, 16))
     for y, row in enumerate(rows):
         for x, dot in enumerate(row):

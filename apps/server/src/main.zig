@@ -83,7 +83,7 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
         @tagName(request.head.method),
         route_label,
         format_label,
-        @intFromEnum(status),
+        @backingInt(status),
         cache_state,
         upstream_ms,
     });
@@ -274,10 +274,12 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             const body_result: anyerror![]u8 = switch (schedule_route) {
                 .season => |year| if (adapter.fetchNflCalendar(arena, year)) |index|
                     cal.seasonPage(arena, index, format)
-                else |err| err,
+                else |err|
+                    err,
                 .week => |week| if (adapter.fetchNflWeek(arena, week.season, week.season_type, week.number)) |board|
                     cal.weekPage(arena, board, format)
-                else |err| err,
+                else |err|
+                    err,
             };
             upstream_ms = elapsedMs(start, io);
             cache_state = "n/a";
@@ -827,6 +829,18 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             font_headers[2] = .{ .name = "x-content-type-options", .value = "nosniff" };
             try request.respond(body, .{ .status = status, .extra_headers = font_headers[0..] });
         },
+        .team_mark => |mark| {
+            const body = try server_app.render.teamMarkText(arena, mark) orelse {
+                status = .not_found;
+                try respondError(arena, request, "team mark not found", .text, status);
+                return;
+            };
+            status = .ok;
+            try respond(request, body, .text, status, &.{
+                .{ .name = "cache-control", .value = "public, max-age=86400" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+            });
+        },
         .teams => |teams_route| {
             const league = core.leagues.find(teams_route.league) orelse {
                 status = .not_found;
@@ -902,6 +916,7 @@ fn routeLabel(arena: std.mem.Allocator, route: server_app.router.Route) ![]u8 {
         .team_game => |r| std.fmt.allocPrint(arena, "team-game/{s}/{s}", .{ r.league, r.abbr }),
         .team_last => |r| std.fmt.allocPrint(arena, "team-last/{s}/{s}", .{ r.league, r.abbr }),
         .team_next => |r| std.fmt.allocPrint(arena, "team-next/{s}/{s}", .{ r.league, r.abbr }),
+        .team_mark => |r| std.fmt.allocPrint(arena, "team-mark/{s}/{s}", .{ r.league, r.abbr }),
         .date_alias => |r| std.fmt.allocPrint(arena, "date-alias/{s}/{s}", .{ r.league, r.date }),
         .week_alias => |r| std.fmt.allocPrint(arena, "week-alias/{s}/{s}", .{ r.league, r.season }),
         .date_event => |r| std.fmt.allocPrint(arena, "date-event/{s}/{s}", .{ r.league, r.date }),

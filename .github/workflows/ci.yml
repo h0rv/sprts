@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
       - run: mise install
+      - run: sh tools/test-sprts-shell.sh
       - run: mise run check
       - run: cd apps/cli && mise exec -- zig build test && mise exec -- zig build
 

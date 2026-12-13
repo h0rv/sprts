@@ -1,8 +1,12 @@
 #!/bin/sh
-# sprts — scores in your terminal (needs only curl).
+# sprts — scores in your terminal. The overview and banner modes also use jq.
 # Source from .zshrc/.bashrc, or drop in ~/.local/bin/ as `sprts` (chmod +x).
 # Env: SPRTS_HOST (default https://sprts.horv.co), SPRTS_LEAGUE (e.g. mlb), SPRTS_TEAM (e.g. PHI).
 sprts() {
+    case "${1:-}" in
+        brief|card|greet|banner|status|live|follow) sprts_display "$@"; return ;;
+        claude) shift; sprts_claude "$@"; return ;;
+    esac
     _sH="${SPRTS_HOST:-https://sprts.horv.co}"
     _sJ=0
     _sW=0
@@ -18,6 +22,10 @@ usage: sprts [--json] [--help] [watch] <league> [team|id|date|flag] [...]
   sprts watch mlb       re-curl every 15s until ^C    sprts --json mlb   /api/v1/...
   sprts mlb phi last    last game (live else final)   sprts mlb phi next   next game
   sprts mlb phi game    most relevant game            sprts watch mlb phi last
+  sprts card nba/phi   full team logo and schedule    sprts greet        cached shell greeting
+  sprts banner nba/phi small logo with cached scores  sprts claude       Claude Code with that banner
+  sprts status nba/phi one line for prompts or tmux   sprts live nba nhl games in progress
+  sprts follow nba/phi print score and state changes  sprts brief        compact team info
 date words (today|tomorrow|yesterday|YYYY-MM-DD) -> ?date=; 0, *=*, weekN -> query
 env: SPRTS_HOST SPRTS_LEAGUE SPRTS_TEAM
 EOF
@@ -98,4 +106,398 @@ EOF
         done
     else curl -sS -L "$_sH$_sP${_sQ:+?$_sQ}"; fi
 }
-case "${0##*/}" in sprts | sprts.sh) sprts "$@" ;; esac
+
+# Session-only settings. Running this from a sourced function must not
+# replace the caller's shell.
+sprts_claude() (
+    if ! command -v claude >/dev/null 2>&1; then
+        printf '%s\n' 'sprts: Claude Code is not on PATH' >&2
+        exit 127
+    fi
+    if ! [ -t 0 ] || ! [ -t 1 ]; then exec claude "$@"; fi
+    for arg do
+        case "$arg" in
+            -p|--print|-h|--help|-v|--version|--settings|--settings=*) exec claude "$@" ;;
+        esac
+    done
+    sprts_display greet
+    exec claude --settings '{"statusLine":{"type":"command","command":"SPRTS_COLOR=1 sprts banner","refreshInterval":15}}' "$@"
+)
+
+
+# Compact scores, artwork, and cached terminal output.
+sprts_display() (
+    # A sourced Zsh function otherwise won't split the space-separated picks.
+    if [ -n "${ZSH_VERSION:-}" ]; then emulate -L sh; fi
+    usage() {
+        printf '%s\n' \
+            'Usage: sprts [brief|card|greet|banner|status|live|follow] [LEAGUE[/TEAM] ...]' \
+            '  card   Large team logo with recent scores and upcoming games.' \
+            '  brief  Team record, last three results and next two games.' \
+            '         A league pick or an explicit --date shows a daily scoreboard.' \
+            '  live   Show only games in progress.' \
+            '  greet  Print a cached team card and refresh it in the background.' \
+            '         Use greet --compact to skip the artwork.' \
+            '  banner Print a small team logo and cached scores for Claude Code.' \
+            '  status Print one cached line for a shell prompt or tmux.' \
+            '  follow Print scores once, then print only score or state changes.' \
+            '' \
+            'Examples: sprts brief nba/phi nhl/phi' \
+            '          sprts live nba nhl' \
+            '          sprts card nba/phi' \
+            '          sprts brief --date yesterday nba/phi' \
+            '          sprts follow nba/phi nfl/phi' \
+            '' \
+            'Set SPRTS_PICKS to a space-separated list of picks. The default is nba/phi.' \
+            'SPRTS_HOST overrides https://sprts.horv.co. Set NO_COLOR for plain text.'
+    }
+
+    fail() {
+        printf 'sprts: %s\n' "$1" >&2
+        exit 2
+    }
+
+    case "${1:-}" in
+        -h|--help) usage; exit 0 ;;
+        brief|card|live|greet|banner|status|follow) mode=$1; shift ;;
+        *) mode=brief ;;
+    esac
+    case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+    requested=today
+    daily=0
+    compact=0
+    if [ "$mode" = greet ] && [ "${1:-}" = --compact ]; then
+        compact=1
+        shift
+    fi
+    if [ "${1:-}" = --date ]; then
+        daily=1
+        [ "$#" -ge 2 ] || fail 'give --date a day'
+        case "$mode" in brief|live) ;; *) fail '--date works with brief or live' ;; esac
+        requested=$2
+        shift 2
+    fi
+    case "$requested" in
+        today|tomorrow|yesterday|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+        *) fail 'use YYYY-MM-DD, today, yesterday or tomorrow' ;;
+    esac
+    for dependency in curl jq; do
+        if ! command -v "$dependency" >/dev/null 2>&1; then
+            case "$mode" in greet|banner|status) exit 0 ;; esac
+            fail "$dependency is required"
+        fi
+    done
+    base=${SPRTS_HOST:-https://sprts.horv.co}
+    base=${base%/}
+    case "$base" in http://?*|https://?*) ;; *) fail 'SPRTS_HOST must be an HTTP or HTTPS URL' ;; esac
+    # Expand the user's list into words, never paths from the current directory.
+    set -f
+    if [ "$#" -eq 0 ]; then
+        # shellcheck disable=SC2086
+        set -- ${SPRTS_PICKS:-nba/phi}
+    fi
+    [ "$#" -gt 0 ] && [ "$#" -le 12 ] || fail 'pick from 1 to 12 leagues or teams'
+    picks=''
+    leagues=''
+    for pick do
+        pick=$(printf '%s' "$pick" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+        league=${pick%%/*}
+        team=${pick#*/}
+        case "$league" in ''|*[!a-z0-9]*) fail "invalid league: $pick" ;; esac
+        case "$pick" in
+            */*) case "$team" in ''|*[!a-z0-9-]*) fail "use LEAGUE/TEAM: $pick" ;; esac ;;
+        esac
+        [ "${#pick}" -le 32 ] || fail "pick is too long: $pick"
+        case " $picks " in *" $pick "*) continue ;; esac
+        picks=${picks:+$picks }$pick
+        case " $leagues " in *" $league "*) ;; *) leagues=${leagues:+$leagues }$league ;; esac
+    done
+    color=0
+    if [ -z "${NO_COLOR+x}" ]; then
+        if [ "${SPRTS_COLOR:-}" = 1 ] || { [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; }; then color=1; fi
+    fi
+    cols=${COLUMNS:-}
+    if [ -z "$cols" ] && [ -t 0 ] && [ -t 1 ]; then
+        size=$(stty size 2>/dev/null) || size=
+        cols=${size##* }
+    fi
+    case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
+
+    today_et() { TZ=America/New_York date +%Y-%m-%d; }
+
+    api() {
+        curl -q -fsS --globoff --connect-timeout 1 --max-time 4 "$base/api/v1/$1?date=$2" 2>/dev/null
+    }
+
+    # An outage isn't an empty slate. Filter here so the watcher and cache
+    # don't need to hold whole feeds.
+    fetch_board() {
+        query_day=$1 lg=$2
+        if payload=$(api "$lg" "$query_day") &&
+           board=$(printf '%s' "$payload" | jq -ec --arg lg "$lg" --arg picks "$picks" --arg day "$query_day" '
+               select(.league == $lg and (.date | type) == "string" and (.games | type) == "array")
+               | select(($day | test("^[0-9]{4}-") | not) or .date == $day)
+               | ($picks | split(" ") | map(split("/")) | map(select(.[0] == $lg))) as $want
+               | {league, date, games: [.games[]
+                   | select(. as $g | any($want[]; length == 1 or
+                       (.[1] as $team | any($g.participants[]; (.abbreviation | ascii_downcase) == $team))))
+                   | {id, name, state, status, participants: [.participants[] | {id, abbreviation, name, score, home_away}]}]}
+           ' 2>/dev/null); then
+            printf '%s\n' "$board"
+        else
+            jq -cn --arg league "$lg" '{league: $league, error: true, games: []}'
+        fi
+    }
+
+    fetch_boards() {
+        for board_league in $leagues; do fetch_board "$1" "$board_league"; done
+    }
+
+    fetch_mark() {
+        curl -q -fsS --globoff --connect-timeout 1 --max-time 2 --max-filesize 16384 "$base/$1/mark?color=1&size=$2" 2>/dev/null
+    }
+
+    fetch_team() {
+        if payload=$(api "$2" "$1") &&
+           card=$(printf '%s' "$payload" | jq -ec --arg day "$1" --arg pick "$2" '
+               def game: {id, date, home_away, opponent_abbrev, result};
+               def active: (.status // "" | test("postponed|cancell?ed|abandoned"; "i") | not);
+               select(.date == $day and ((.league + "/" + (.team.abbrev | ascii_downcase)) == $pick))
+               | .live.id as $live_id
+               | {league, team: (.team | {abbrev, name, record_summary, standing_summary}), live: (.live | if . then game else null end),
+                   last: [(.last // [])[], (.extra_past // [])[] | select(.state == "post" and active and (.our_score // "") != "" and (.opp_score // "") != "") | game]
+                       | unique_by(.id) | sort_by(.date) | reverse | .[:3],
+                   next: [(.next // [])[], (.extra_next // [])[] | select(.state == "pre" and .id != $live_id and active) | game]
+                       | unique_by(.id) | sort_by(.date) | .[:2]}
+           ' 2>/dev/null); then
+            if [ "${3:-0}" -gt 0 ]; then
+                mark=$(fetch_mark "$2" md) || mark=
+                mini=''
+                if [ "$3" -eq 2 ]; then mini=$(fetch_mark "$2" xs) || mini=; fi
+                printf '%s\n' "$card" | jq -c --arg mark "$mark" --arg mini "$mini" '. + {featured: true, mark: $mark, mini: $mini}'
+            else
+                printf '%s\n' "$card"
+            fi
+        else
+            jq -cn --arg label "$2" '{league: $label, error: true}'
+        fi
+    }
+
+    fetch_cards() {
+        featured=${2:-0}
+        for selection in $picks; do
+            case "$selection" in
+                */*) fetch_team "$1" "$selection" "$featured"; featured=0 ;;
+                *) fetch_board "$1" "$selection" ;;
+            esac
+        done
+    }
+
+    render() {
+        TZ=America/New_York jq -r --arg mode "$1" --argjson color "$color" --arg columns "$cols" '
+            def safe: (. // "" | tostring | explode | map(select(. >= 32 and (. < 127 or . > 159))) | implode);
+            def paint($ink): if $color == 1 then "\u001b[" + $ink + "m" + . + "\u001b[0m" else . end;
+            def side($state):
+                ((.abbreviation | safe) | if . == "" then "?" else . end) +
+                (if $state == "pre" or (.score | safe) == "" then "" else " " + (.score | safe) end);
+            def matchup:
+                .state as $state | if (.participants | length) == 2 and all(.participants[]; (.abbreviation | safe) != "") then
+                    (if any(.participants[]; .home_away == "away") then
+                        [.participants[] | select(.home_away == "away")] + [.participants[] | select(.home_away != "away")]
+                     else .participants end) | map(side($state)) | join(" @ ")
+                else (.name | safe) end;
+            def row($league):
+                ($league | ascii_upcase | paint("2")) + "  " + matchup + "  " +
+                (.state as $state | (.status | safe) | paint(if $state == "in" then "38;5;209" elif $state == "pre" then "38;5;222" else "2" end));
+            def against: (if .home_away == "away" then "at " else "vs " end) + (.opponent_abbrev | safe);
+            def day:
+                .date as $stamp
+                | if ($stamp | length) == 17 then ($stamp[0:16] + ":00Z") else $stamp end
+                | try (fromdateiso8601 | strflocaltime("%m/%d")) catch ($stamp[5:10] | safe | gsub("-"; "/"));
+            def last_result:
+                (.result | safe | if startswith("W ") then paint("38;5;114") else . end) + " " + against;
+            def upcoming:
+                (if (.result | endswith(" TBD")) then (.date[5:10] | safe | gsub("-"; "/")) else day end) + " " + (.result | safe);
+            def list_or($fallback): if length == 0 then $fallback else join(" · ") end;
+            def team_card:
+                ([.team.name, .team.record_summary, .team.standing_summary] | map(safe) | map(select(length > 0)) | join(" · ")),
+                (if .live then "  Live  " + (.live | (against + "  " + (.result | safe)) | paint("38;5;209")) else empty end),
+                ("  Last  " + ([.last[] | last_result] | list_or("No recent results"))),
+                ("  Next  " + ([.next[] | upcoming] | list_or("None listed")) + (if (.next | length) > 0 then " (ET)" else "" end));
+            # Allow only the two palette forms and reset used by embedded art.
+            # Never pass through cursor movement, hyperlinks or terminal commands.
+            def sgr: "\u001b\\[(0|38;5;[0-9]{1,3}|38;2;[0-9]{1,3};[0-9]{1,3};[0-9]{1,3})m";
+            def strip: gsub(sgr; "");
+            def logo_rows:
+                (. // "" | split("\n") | map(select(strip | length < 47 and test("^[⠀-⣿ ]+$"))) | .[:12]);
+            def logo_with($art; $info; $left):
+                ([0, ((($info | length) - ($art | length)) / 2 | floor)] | max) as $top
+                | range(0; [($info | length), ($art | length) + $top] | max) as $i
+                | (if $i >= $top then $art[$i - $top] // "" else "" end) as $ink
+                | (if $color == 1 and $ink != "" then ($ink + "\u001b[0m") else ($ink | strip) end) +
+                  (" " * ($left + 4 - ($ink | strip | length))) + ($info[$i] // "");
+            def clipped($width): if length > $width then .[:($width - 1)] + "…" else . end;
+            def muted($text): $text | paint("2");
+            def card_lines($width):
+                ([.team.record_summary, .team.standing_summary] | map(safe) | map(select(length > 0)) | join(" · ")) as $record
+                | [(.team.name | safe | clipped($width) | paint("1;38;5;153")),
+                   ((.league | ascii_upcase) + " / " + (.team.abbrev | safe) | paint("2")),
+                   (if $record != "" then ($record | clipped($width)) else empty end),
+                   (if .live then ("LIVE  " + (.live | (against + "  " + (.result | safe)))) | clipped($width) | paint("38;5;209") else empty end),
+                   "", muted("LAST " + (.last | length | tostring)),
+                   (if (.last | length) == 0 then muted("No recent results")
+                    else .last[] | last_result end),
+                   "", muted("NEXT " + (.next | length | tostring) + "  (ET)"),
+                   (if (.next | length) == 0 then muted("None listed")
+                    else .next[] | upcoming | clipped($width) | paint("38;5;222") end)];
+            def illustrated:
+                ($columns | tonumber | [., 240] | min) as $cols
+                | (.mark | logo_rows) as $art
+                | ([$art[] | strip | length] | max // 0) as $art_width
+                | if $cols < 72 then team_card
+                  elif $art_width == 0 then card_lines($cols - 2)[]
+                  else
+                    ([$art_width, 28] | max) as $left
+                    | logo_with($art; card_lines($cols - $left - 6); $left)
+                  end;
+            def inline_team:
+                (.team.abbrev | safe | paint("1")) as $abbr
+                | if .live then $abbr + "  " + (.live | (.result | safe) + " " + against | paint("38;5;209"))
+                  elif .last[0] then $abbr + "  " + (.last[0] | last_result)
+                  elif .next[0] then $abbr + "  " + (.next[0] | upcoming | paint("38;5;222"))
+                  else $abbr + "  " + (.team.record_summary | safe) end;
+            # Leave room for the padding Claude Code adds to each side.
+            def status_width: ([1, ($columns | tonumber) - 6] | max);
+            def clean_status: gsub("\u001b\\[[0-9;]+m"; "");
+            def status_line:
+                [.[] | select(.error | not)] as $available
+                | [($available[] | select(.team and .live) | inline_team),
+                   ($available[] | .league as $lg | .games[]? | select(.state == "in") | row($lg)),
+                   ($available[] | if .team then inline_team else .league as $lg | .games[0] // empty | row($lg) end)]
+                | .[0] // empty | clean_status | clipped(status_width) | paint("38;5;153");
+            def mini_banner:
+                (.mini | logo_rows | .[:4]) as $art
+                | ([$art[] | strip | length] | max // 0) as $left
+                | (status_width - $left - 4) as $width
+                | if $left == 0 or $width < 22 then inline_team | clean_status | clipped(status_width) | paint("38;5;153")
+                  else logo_with($art; [
+                    ([.team.name, .team.record_summary] | map(safe) | map(select(length > 0)) | join(" · ") | clipped($width) | paint("1;38;5;153")),
+                    (if .live then .live | ("Live  " + (.result | safe) + " " + against) | clipped($width) | paint("38;5;209")
+                     elif .last[0] then .last[0] | ("Last  " + (last_result | clean_status)) | clipped($width)
+                     else empty end),
+                    (.next[0] // empty | "Next  " + upcoming + " ET" | clipped($width) | paint("38;5;222"))
+                  ]; $left) end;
+            if $mode == "status" then status_line
+            elif $mode == "banner" then
+                ([.[] | select(.team and .featured)] | .[0]) as $team
+                | if $team then $team | mini_banner else status_line end
+            elif $mode == "live" then
+                [.[] | .league as $lg | .games[] | select(.state == "in") | row($lg)] as $live
+                | if ($live | length) > 0 then $live[] elif any(.[]; .error) then "Live scores unavailable for some leagues." else "No live games among your picks." end,
+                  (.[] | select(.error) | (.league | ascii_upcase) + "  Scores unavailable")
+            else
+                .[] | .league as $lg | .games as $games
+                | if .error then ($lg | ascii_upcase) + "  Scores unavailable"
+                  elif .team then if .featured and ($mode == "card" or $mode == "greet") then illustrated else team_card end
+                  elif ($games | length) == 0 then if $mode == "changes" then empty else ($lg | ascii_upcase) + "  No games for your picks" end
+                  elif $mode == "greet" then ($games[:3][] | row($lg)),
+                      (if ($games | length) > 3 then "     +" + (($games | length) - 3 | tostring) + " more" else empty end)
+                  else $games[] | row($lg) end
+            end
+        '
+    }
+
+    # Keep the cache private. Store the source and picks with the data so an
+    # accidental cache-key collision never displays another board.
+    greet() {
+        day=$(today_et) || return
+        now=$(date +%s) || return
+        cache_home=${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}
+        [ -n "$cache_home" ] || return 0
+        cache=$cache_home/sprts
+        (umask 077; mkdir -p "$cache") 2>/dev/null || return
+        checksum=$(printf '%s\n' team-cards-v3 "$compact" "$base" "$picks" | cksum) || return
+        file=$cache/${checksum%% *}.json
+        lock=$file.refresh
+        # Keep old scores briefly on failure, but never carry them into a new day.
+        if [ -r "$file" ]; then
+            cached=$(jq -ec --arg day "$day" --arg base "$base" --arg picks "$picks" --argjson now "$now" '
+                select(.date == $day and .base == $base and .picks == $picks and
+                    (.time | type) == "number" and .time <= $now and ($now - .time < 600))
+            ' "$file" 2>/dev/null) || cached=
+            if [ -n "$cached" ]; then
+                printf '%s\n' "$cached" | jq -c '.boards' | render "$mode"
+                age=$(printf '%s\n' "$cached" | jq -r --argjson now "$now" '$now - .time')
+                [ "$age" -ge 75 ] || return 0
+            fi
+        fi
+        # One refresh even when several shells start together. Curl is bounded,
+        # so a two-minute-old lock can only be left over from an interrupted job.
+        if [ -d "$lock" ]; then
+            find "$lock" -prune -type d -mmin +2 -exec rmdir {} \; 2>/dev/null
+        fi
+        mkdir "$lock" 2>/dev/null || return 0
+        (
+            umask 077
+            tmp=
+            trap '[ -z "$tmp" ] || rm -f "$tmp"; rmdir "$lock"' EXIT
+            trap 'exit 1' HUP INT TERM
+            tmp=$(mktemp "$cache/.board.XXXXXXXX") || exit 1
+            fetch_cards "$day" "$((2 * (1 - compact)))" | jq -e -s --arg day "$day" --arg base "$base" --arg picks "$picks" --argjson now "$now" '
+                select(any(.[]; .error | not)) | {date: $day, base: $base, picks: $picks, time: $now, boards: .}
+            ' > "$tmp" && mv -f "$tmp" "$file"
+        ) </dev/null >/dev/null 2>&1 &
+    }
+
+    watch() {
+        prior='{}'
+        printf 'Watching %s. Ctrl+C to stop.\n\n' "$picks"
+        while :; do
+            today=$(today_et) || return
+            fresh=$(fetch_boards "$today" | jq -sc .) || return
+            delta=$(printf '%s\n' "$fresh" | jq -c --argjson prior "$prior" '
+                def different($old):
+                    . as $game | .state != $old.state or
+                    (.state != "in" and .status != $old.status) or
+                    any(.participants[]; . as $p | $p.id != "" and ($p.score // "") != "" and
+                        any($old.participants[]; .id == $p.id and .score != $p.score));
+                [ .[] | select(.error | not) | . as $board
+                  | ($prior[$board.league]) as $before
+                  | if $before.date != .date then . else
+                      ($before.games | INDEX(.id)) as $old_games
+                      | .games |= map(. as $game | $old_games[$game.id] as $old
+                          | select($game.id != "" and $old != null and different($old)))
+                    end ]
+            ') || return
+            output=$(printf '%s\n' "$delta" | render changes) || return
+            if [ -n "$output" ]; then
+                printf '%s ET\n%s\n\n' "$(TZ=America/New_York date +%H:%M)" "$output"
+            fi
+            prior=$(printf '%s\n' "$fresh" | jq -c --argjson prior "$prior" '
+                reduce (.[] | select(.error | not)) as $board ($prior; .[$board.league] = $board)
+            ') || return
+            sleep 15 || return 0
+        done
+    }
+
+    case "$mode" in
+        greet|banner|status) greet ;;
+        follow) watch ;;
+        card) day=$(today_et) || exit 1; fetch_cards "$day" 1 | jq -sc . | render card ;;
+        brief)
+            if [ "$daily" -eq 1 ]; then
+                fetch_boards "$requested" | jq -sc . | render brief
+            else
+                day=$(today_et) || exit 1
+                fetch_cards "$day" | jq -sc . | render brief
+            fi ;;
+        live) fetch_boards "$requested" | jq -sc . | render live ;;
+    esac
+)
+
+# When Zsh sources a file it sets $0 to the file name. Only run the entry
+# point when executed, so sourcing it at shell startup never fetches scores.
+case "${ZSH_EVAL_CONTEXT:-}" in
+    *:file|*:file:*) ;;
+    *) case "${0##*/}" in sprts | sprts.sh) sprts "$@" ;; esac ;;
+esac

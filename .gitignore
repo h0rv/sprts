@@ -1,5 +1,6 @@
 .zig-cache/
 zig-out/
+/apps/cli/dist/
 zig-pkg/
 apps/server/zig-pkg/
 .worktrees/

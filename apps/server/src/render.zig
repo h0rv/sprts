@@ -1690,6 +1690,30 @@ pub fn leaguesJson(allocator: std.mem.Allocator) ![]u8 {
     return validatedJson(leagues.LeagueList, allocator, .{ .leagues = &leagues.all });
 }
 
+/// Serve a team mark without fetching any scores or team metadata.
+pub fn teamMarkText(allocator: std.mem.Allocator, mark: router.TeamMarkRoute) !?[]const u8 {
+    const mono = core.art.teamArt(mark.league, mark.abbr, mark.size) orelse return null;
+    if (!mark.color) return mono;
+    const colored = core.art.teamArtColor(mark.league, mark.abbr, mark.size) orelse return mono;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try core.ink.writeTerminalMark(&out.writer, colored);
+    return try out.toOwnedSlice();
+}
+
+test "large team mark can be fetched without a team lookup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const mono = (try teamMarkText(alloc, router.parse("/nba/phi/mark").team_mark)).?;
+    try std.testing.expectEqualStrings(core.art.teamArt("nba", "phi", .md).?, mono);
+    try std.testing.expect(std.mem.count(u8, mono, "\n") > 4);
+    const mini = (try teamMarkText(alloc, router.parse("/nba/phi/mark?color=1&size=xs").team_mark)).?;
+    try std.testing.expect(std.mem.find(u8, mini, "\x1b[") != null);
+    try std.testing.expect(std.mem.count(u8, mini, "\n") <= 4);
+    try std.testing.expectEqual(null, try teamMarkText(alloc, router.parse("/nba/invalid/mark").team_mark));
+}
+
 /// Keep text and browser directories in provider order, like the JSON API.
 pub fn teamDirectory(allocator: std.mem.Allocator, list: core.schedule.TeamList, format: router.Format) ![]u8 {
     if (format == .json) return teamsJson(allocator, list);

@@ -197,14 +197,14 @@ const teams_nba = std.StaticStringMap(Entry).initComptime(.{
     .{ "NY", Entry{ .xs = data_nba[81737..81885], .sm = data_nba[82450..82780], .md = data_nba[84025..84518], .color = Color{ .xs = data_nba[81886..82449], .sm = data_nba[82781..84024], .md = data_nba[84519..86499] } } },
     .{ "OKC", Entry{ .xs = data_nba[86504..86606], .sm = data_nba[86972..87183], .md = data_nba[87975..88301], .color = Color{ .xs = data_nba[86607..86971], .sm = data_nba[87184..87974], .md = data_nba[88302..89506] } } },
     .{ "ORL", Entry{ .xs = data_nba[89511..89671], .sm = data_nba[90192..90506], .md = data_nba[91592..92002], .color = Color{ .xs = data_nba[89672..90191], .sm = data_nba[90507..91591], .md = data_nba[92003..93442] } } },
-    .{ "PHI", Entry{ .xs = data_nba[93447..93567], .sm = data_nba[93805..94117], .md = data_nba[94707..95179], .color = Color{ .xs = data_nba[93568..93804], .sm = data_nba[94118..94706], .md = data_nba[95180..95994] } } },
-    .{ "PHX", Entry{ .xs = data_nba[95999..96153], .sm = data_nba[96579..96875], .md = data_nba[97651..98095], .color = Color{ .xs = data_nba[96154..96578], .sm = data_nba[96876..97650], .md = data_nba[98096..99093] } } },
-    .{ "POR", Entry{ .xs = data_nba[99098..99255], .sm = data_nba[99896..100247], .md = data_nba[101525..102048], .color = Color{ .xs = data_nba[99256..99895], .sm = data_nba[100248..101524], .md = data_nba[102049..104251] } } },
-    .{ "SA", Entry{ .xs = data_nba[104255..104385], .sm = data_nba[104875..105169], .md = data_nba[106229..106656], .color = Color{ .xs = data_nba[104386..104874], .sm = data_nba[105170..106228], .md = data_nba[106657..108144] } } },
-    .{ "SAC", Entry{ .xs = data_nba[108149..108318], .sm = data_nba[109058..109430], .md = data_nba[110830..111386], .color = Color{ .xs = data_nba[108319..109057], .sm = data_nba[109431..110829], .md = data_nba[111387..113503] } } },
-    .{ "TOR", Entry{ .xs = data_nba[113508..113674], .sm = data_nba[113917..114295], .md = data_nba[114810..115375], .color = Color{ .xs = data_nba[113675..113916], .sm = data_nba[114296..114809], .md = data_nba[115376..116076] } } },
-    .{ "UTAH", Entry{ .xs = data_nba[116082..116200], .sm = data_nba[116390..116577], .md = data_nba[116836..117114], .color = Color{ .xs = data_nba[116201..116389], .sm = data_nba[116578..116835], .md = data_nba[117115..117463] } } },
-    .{ "WSH", Entry{ .xs = data_nba[117468..117619], .sm = data_nba[118154..118508], .md = data_nba[119645..120159], .color = Color{ .xs = data_nba[117620..118153], .sm = data_nba[118509..119644], .md = data_nba[120160..121671] } } },
+    .{ "PHI", Entry{ .xs = data_nba[93447..93598], .sm = data_nba[93896..94226], .md = data_nba[94759..95255], .color = Color{ .xs = data_nba[93599..93895], .sm = data_nba[94227..94758], .md = data_nba[95256..95966] } } },
+    .{ "PHX", Entry{ .xs = data_nba[95971..96125], .sm = data_nba[96551..96847], .md = data_nba[97623..98067], .color = Color{ .xs = data_nba[96126..96550], .sm = data_nba[96848..97622], .md = data_nba[98068..99065] } } },
+    .{ "POR", Entry{ .xs = data_nba[99070..99227], .sm = data_nba[99868..100219], .md = data_nba[101497..102020], .color = Color{ .xs = data_nba[99228..99867], .sm = data_nba[100220..101496], .md = data_nba[102021..104223] } } },
+    .{ "SA", Entry{ .xs = data_nba[104227..104357], .sm = data_nba[104847..105141], .md = data_nba[106201..106628], .color = Color{ .xs = data_nba[104358..104846], .sm = data_nba[105142..106200], .md = data_nba[106629..108116] } } },
+    .{ "SAC", Entry{ .xs = data_nba[108121..108290], .sm = data_nba[109030..109402], .md = data_nba[110802..111358], .color = Color{ .xs = data_nba[108291..109029], .sm = data_nba[109403..110801], .md = data_nba[111359..113475] } } },
+    .{ "TOR", Entry{ .xs = data_nba[113480..113646], .sm = data_nba[113889..114267], .md = data_nba[114782..115347], .color = Color{ .xs = data_nba[113647..113888], .sm = data_nba[114268..114781], .md = data_nba[115348..116048] } } },
+    .{ "UTAH", Entry{ .xs = data_nba[116054..116172], .sm = data_nba[116362..116549], .md = data_nba[116808..117086], .color = Color{ .xs = data_nba[116173..116361], .sm = data_nba[116550..116807], .md = data_nba[117087..117435] } } },
+    .{ "WSH", Entry{ .xs = data_nba[117440..117591], .sm = data_nba[118126..118480], .md = data_nba[119617..120131], .color = Color{ .xs = data_nba[117592..118125], .sm = data_nba[118481..119616], .md = data_nba[120132..121643] } } },
 });
 
 const data_ncaaf = @embedFile("art/ncaaf.art");

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>sprts banner recording</title>
+<link rel="stylesheet" href="/xterm.css">
+<style>
+  @font-face {
+    font-family: 'Plex Mono';
+    src: url('/fonts/plex-mono-latin1-e8993d94.woff2') format('woff2');
+  }
+  :root {
+    --canvas: #0e0e0e;
+    --terminal: #141414;
+    --footer: #191919;
+    --header: #202020;
+    --border: #363636;
+    --text: #e8e8e8;
+    --muted: #ababab;
+    background: var(--canvas); color: var(--text); font: 14px 'Plex Mono', monospace;
+  }
+  body { margin: 12px; }
+  #window { background: var(--terminal); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+  header, footer { padding: 10px 16px; }
+  header { display: flex; justify-content: space-between; background: var(--header); border-bottom: 1px solid var(--border); }
+  header span { color: var(--muted); }
+  #terminal { padding: 10px 16px 9px; }
+  footer { box-sizing: border-box; height: 127px; visibility: hidden; border-top: 1px solid var(--border); }
+  footer.visible { visibility: visible; background: var(--footer); }
+  footer > span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+</style>
+<main id="window">
+  <header>sprts <span>Sample scores</span></header>
+  <div id="terminal"></div>
+  <footer>
+    <span>Claude Code banner preview</span>
+    <div id="status"></div>
+  </footer>
+</main>
+<script src="/xterm.min.js"></script>
+<script>
+  window.prepare = async cols => {
+    const fontFamily = 'Plex Mono, Menlo, Consolas, monospace';
+    await document.fonts.load('16px "Plex Mono"');
+    const colors = getComputedStyle(document.documentElement);
+    const color = name => colors.getPropertyValue(`--${name}`).trim();
+    const options = {
+      cols, fontFamily, fontSize: 16, disableStdin: true,
+      scrollback: 0, convertEol: true,
+      theme: { background: color('terminal'), foreground: color('text') },
+    };
+    window.terminal = new Terminal({ ...options, rows: 16 });
+    terminal.open(document.getElementById('terminal'));
+    window.statusLine = new Terminal({ ...options, rows: 4, theme: { ...options.theme, background: color('footer') } });
+    statusLine.open(document.getElementById('status'));
+  };
+</script>
+</html>

@@ -26,14 +26,74 @@ curl -N 'https://sprts.horv.co/mlb?stream=sse'
 
 ## Shell client
 
-`tools/sprts` needs only curl. Copy it to your path:
+The basic `sprts` commands need only curl. Download the shell client from the latest release. Make sure `~/.local/bin` is on your `PATH`.
 
 ```sh
-install -m755 tools/sprts ~/.local/bin/sprts
+mkdir -p ~/.local/bin
+curl -fsSLo ~/.local/bin/sprts https://github.com/h0rv/sprts/releases/latest/download/sprts
+chmod +x ~/.local/bin/sprts
+```
+
+If you cloned the repo, you can install it with `install -m755 tools/sprts ~/.local/bin/sprts` instead.
+
+```sh
 sprts mlb
 sprts mlb 2026-09-06
-sprts mlb --watch
+sprts watch mlb
 ```
+
+### A team banner for your terminal
+
+![The Sixers logo in the terminal greeting and Claude Code banner, with sample scores](assets/team-banner.gif)
+
+The `sprts` commands below use curl and jq. The Sixers are the default pick. A team pick shows its record, standing, any live game, its last three results and its next two games. A league pick shows today's slate. You can mix them.
+
+```sh
+sprts card nba/phi                    # Large team logo and game info
+sprts brief                           # Compact Sixers results and schedule
+sprts brief --date yesterday nba/phi  # Only yesterday's Sixers game
+sprts live nba nhl                    # Only games in progress
+sprts follow nba/phi nfl/phi          # Print score and state changes
+alias sixers='sprts card nba/phi'
+```
+
+#### Show scores when your terminal opens
+
+Once `sprts` and `jq` are on your `PATH`, copy the block for your shell into the file below. Replace the picks with the teams and leagues you follow. Put the team whose logo you want first.
+
+**Bash or Zsh:** Add this to `~/.bashrc` or `~/.zshrc`. If your terminal opens Bash as a login shell and `~/.bash_profile` does not load `~/.bashrc`, add it to `~/.bash_profile` instead.
+
+```sh
+export SPRTS_PICKS='nba/phi nhl/phi nfl'
+if [[ $- == *i* && -t 1 ]] && command -v sprts >/dev/null 2>&1; then
+  sprts greet
+fi
+```
+
+**Fish:** Add this to `~/.config/fish/config.fish` (or `$XDG_CONFIG_HOME/fish/config.fish` if set).
+
+```fish
+if status is-interactive; and isatty stdout; and command -q sprts
+    set -gx SPRTS_PICKS 'nba/phi nhl/phi nfl'
+    sprts greet
+end
+```
+
+Open a new terminal tab to try it. `sprts greet` shows cached scores and refreshes them in the background, so the first tab may be quiet. Run `sprts card nba/phi` to see a card right away. For a smaller greeting, replace `sprts greet` with `sprts greet --compact`. For a single line, use `sprts status`.
+
+### Scores in Claude Code or tmux
+
+```sh
+SPRTS_PICKS=nba/phi sprts claude
+```
+
+This puts the team logo, latest score and next game in the Claude Code banner for that session. It does not change your settings files or send anything to the model. If you already have a status line, you can call `SPRTS_COLOR=1 sprts banner nba/phi` from it. Use `sprts status` when you want one line without the logo.
+
+```tmux
+set -g status-right '#(sprts status nba/phi)'
+```
+
+The GIF shows sample scores and a preview of the Claude Code banner. Record it again with `mise exec -- node demo/record-banner.mjs`.
 
 ## TUI client
 
@@ -78,6 +138,7 @@ docker run --rm -p 8080:8080 sprts
 * `/{league}/{id}?plays=scoring`: show scoring plays instead of every play in text or HTML. Add `&height=20` to see up to 20 plays.
 * `/{league}/standings`: the current table.
 * `/{league}/teams`: team names and abbreviations. Open a row to see the schedule. For JSON, use `/api/v1/{league}/teams`.
+* `/{league}/{abbr}/mark`: a team logo in terminal text. Add `?color=1` for color or `?size=xs` for the small banner mark.
 * `/api/v1/...`: the same shapes as JSON.
 * `/openapi.json`, `/docs`, `/llms.txt`: spec, reference, and agent guide.
 * `/:help`: the full route and flag list, in the terminal too.

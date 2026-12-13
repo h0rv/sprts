@@ -235,6 +235,13 @@ pub fn fetch(request: *workers.Request, env: *workers.Env, _: *workers.Context) 
         .team_game => |route| return serveTeamGame(env, alloc, route, format),
         .team_last => |route| return serveTeamLast(env, alloc, route, format),
         .team_next => |route| return serveTeamNext(env, alloc, route, format),
+        .team_mark => |mark| {
+            const body = try render.teamMarkText(alloc, mark) orelse
+                return errorResponse(alloc, "team mark not found", .text, .not_found);
+            var response = staticResponse(body, contentType(.text), null);
+            response.setHeader("cache-control", "public, max-age=86400");
+            return response;
+        },
         .date_alias => |route| return serveDateAlias(env, alloc, route, format, zone),
         .week_alias => |route| return serveWeekAlias(env, alloc, route, format),
         .date_event => |route| return serveDateEvent(env, alloc, route, format, zone),
@@ -268,10 +275,12 @@ fn serveNflSchedule(env: *workers.Env, alloc: std.mem.Allocator, route: router.N
     const body_result: anyerror![]u8 = switch (route) {
         .season => |year| if (adapter.fetchNflCalendar(alloc, year)) |index|
             calendar.seasonPage(alloc, index, format)
-        else |err| err,
+        else |err|
+            err,
         .week => |week| if (adapter.fetchNflWeek(alloc, week.season, week.season_type, week.number)) |board|
             calendar.weekPage(alloc, board, format)
-        else |err| err,
+        else |err|
+            err,
     };
     const body = body_result catch |err| {
         const missing = err == error.NflScheduleNotFound;

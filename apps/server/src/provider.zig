@@ -3218,10 +3218,9 @@ test "fetchDetail derives live situation from the last play" {
 /// tag, and footer day-flip links all read it. The live join always reads
 /// clock-today's board (live games only exist now).
 ///
-/// Season rule: around the December/January wrap (early January, before
-/// ESPN publishes the new schedule) the page-day season comes back
-/// empty, so `fetchTeam` falls back to the previous year once. An empty
-/// fallback yields a view with no games rather than an error.
+/// Season rule: use the season that contains the page day. ESPN labels
+/// winter basketball and hockey by the year the season ends. Fall back
+/// once when a new season has no games yet.
 ///
 /// Live join: the schedule cannot tell live games apart (a game later today
 /// still reads `pre`), so schedule event ids are intersected with that
@@ -3629,13 +3628,23 @@ fn liveRefFromBoardGame(arena: std.mem.Allocator, game: core.domain.Game, abbrev
     };
 }
 
+fn teamScheduleSeason(slug: []const u8, day: []const u8) !u16 {
+    const year = try std.fmt.parseInt(u16, day[0..4], 10);
+    // ESPN labels the 2026-27 season as 2027 for these leagues, including
+    // preseason. Soccer and summer basketball still use the start year.
+    if (std.mem.order(u8, day[5..7], "09") != .lt) {
+        for ([_][]const u8{ "nba", "nhl", "ncaam", "ncaaw" }) |league| {
+            if (std.mem.eql(u8, slug, league)) return year + 1;
+        }
+    }
+    return year;
+}
+
 fn fetchTeamImpl(self: EspnAdapter, arena: std.mem.Allocator, league: *const core.leagues.League, abbrev: []const u8, day: []const u8) !core.schedule.TeamView {
     const endpoint = endpointFor(league.slug) orelse return error.UnsupportedLeague;
     const today = try self.today(arena);
-    // Season follows the page day (dateless pages: today, as before); a
-    // short/relative day can never arrive (dispatch resolves `?date=`
-    // first), but the clock year covers any caller that skips validation.
-    const season = if (day.len >= 4) day[0..4] else today[0..4];
+    const year = try teamScheduleSeason(league.slug, if (core.date.validate(day)) day else today);
+    const season = try arena.print("{d}", .{year});
 
     // The default teams endpoint pages at 50 entries (verified live:
     // NCAAF's list omits Ohio State), so college lookups 404. A large
@@ -3650,9 +3659,8 @@ fn fetchTeamImpl(self: EspnAdapter, arena: std.mem.Allocator, league: *const cor
         arena,
         try espn.buildScheduleUrl(arena, self.base_url, endpoint.sport, endpoint.league, team_id, season),
     ), abbrev);
-    if (parsed.events.len == 0) {
-        const year = try std.fmt.parseInt(u16, season, 10);
-        const previous = try std.fmt.allocPrint(arena, "{d}", .{year - 1});
+    if (parsed.events.len == 0 and year > 1) {
+        const previous = try arena.print("{d}", .{year - 1});
         parsed = try parseSchedule(arena, try fetchUrl(
             self,
             arena,
@@ -3815,6 +3823,26 @@ test "fetchTeam resolves abbrev case-insensitively and joins live" {
     try std.testing.expectEqualStrings("Top 7th", view.live.?.status);
     try std.testing.expectEqualStrings("3", view.live.?.our_score);
     try std.testing.expectEqual(@as(usize, 1), fake.schedule_calls);
+}
+
+test "team schedules follow ESPN season years without changing summer leagues" {
+    for ([_][]const u8{ "nba", "nhl", "ncaam", "ncaaw" }) |league| {
+        try std.testing.expectEqual(@as(u16, 2027), try teamScheduleSeason(league, "2026-12-13"));
+        try std.testing.expectEqual(@as(u16, 2027), try teamScheduleSeason(league, "2027-02-01"));
+        try std.testing.expectEqual(@as(u16, 2026), try teamScheduleSeason(league, "2026-08-31"));
+    }
+    for ([_][]const u8{ "mlb", "wnba", "nfl", "epl" }) |league| {
+        try std.testing.expectEqual(@as(u16, 2026), try teamScheduleSeason(league, "2026-12-13"));
+    }
+    var fake = TeamFixtureState{
+        .teams_body = team_fixture_teams,
+        .schedule_body = team_fixture_schedule,
+        .board_body = team_fixture_board,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    _ = try fetchTeam(teamTestAdapter(&fake), arena_state.allocator(), core.leagues.find("nba").?, "PHI", "2026-12-13");
+    try std.testing.expect(std.mem.endsWith(u8, fake.first_schedule_url.?, "?season=2027"));
 }
 
 test "fetchTeam returns TeamNotFound for unknown abbrev" {

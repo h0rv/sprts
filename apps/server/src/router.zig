@@ -1,5 +1,6 @@
 const std = @import("std");
-const dates = @import("sprts_core").date;
+const core = @import("sprts_core");
+const dates = core.date;
 const fonts = @import("fonts.zig");
 
 pub const Format = enum { text, html, json };
@@ -38,6 +39,14 @@ pub const GameRoute = struct {
     art: bool = true,
     quiet: bool = false,
     oneline: bool = false,
+};
+
+/// Static terminal artwork. This path never asks the sports provider.
+pub const TeamMarkRoute = struct {
+    league: []const u8,
+    abbr: []const u8,
+    color: bool,
+    size: core.art.Size,
 };
 
 pub const TeamRoute = struct {
@@ -256,6 +265,7 @@ pub const Route = union(enum) {
     scoreboard: ScoreboardRoute,
     game: GameRoute,
     team: TeamRoute,
+    team_mark: TeamMarkRoute,
     teams: TeamsRoute,
     today: TodayRoute,
     team_game: TeamGameRoute,
@@ -278,6 +288,18 @@ pub const Route = union(enum) {
     not_found,
     bad_date,
 };
+
+test "team mark is a monochrome asset unless color is requested" {
+    const plain = parse("/nba/PHI/mark").team_mark;
+    try std.testing.expectEqualStrings("PHI", plain.abbr);
+    try std.testing.expect(!plain.color);
+    try std.testing.expectEqual(core.art.Size.md, plain.size);
+    const mini = parse("/nba/phi/mark?color=1&size=xs").team_mark;
+    try std.testing.expect(mini.color);
+    try std.testing.expectEqual(core.art.Size.xs, mini.size);
+    try std.testing.expect(parse("/api/v1/nba/phi/mark") == .not_found);
+    try std.testing.expect(parse("/nba/phi/mark/extra") == .not_found);
+}
 
 pub fn parse(target: []const u8) Route {
     const query_at = std.mem.indexOfScalar(u8, target, '?');
@@ -362,6 +384,15 @@ pub fn parse(target: []const u8) Route {
             const seg2 = segment[0..slash2];
             const seg3 = segment[slash2 + 1 ..];
             const api = std.mem.startsWith(u8, path, api_prefix);
+            if (!api and seg2.len > 0 and std.mem.eql(u8, seg3, "mark")) {
+                const size = queryValue(query, "size") orelse "md";
+                return .{ .team_mark = .{
+                    .league = league,
+                    .abbr = seg2,
+                    .color = display.color orelse false,
+                    .size = std.meta.stringToEnum(core.art.Size, size) orelse .md,
+                } };
+            }
             if (seg2.len > 0 and std.mem.eql(u8, seg3, "today") and
                 !isHelpSegment(seg2) and !isStandingsSegment(seg2) and !isTeamsSegment(seg2) and !isTourSegment(seg2))
             {
