@@ -9,6 +9,13 @@ const index = @import("art-index.zig");
 pub const Size = index.Size;
 pub const all_sizes = [_]Size{ .xs, .sm, .md };
 
+/// Half blocks compensate for terminal cells being taller than they are wide.
+pub const wordmark =
+    \\▄▄  ▄▄▄ ▄▄▄ ▄█▄ ▄▄
+    \\▀██ █▄█ █    █▄ ▀██
+    \\    ▀
+++ "\n";
+
 pub fn leagueArt(slug: []const u8) ?[]const u8 {
     _ = slug;
     return null;

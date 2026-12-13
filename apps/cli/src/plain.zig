@@ -4,7 +4,6 @@
 /// shape full text/HTML/JSON documents, while this printer owns the CLI's
 /// compact `AWY 2 @ HME 5  Final` rows. Generic over the scoreboard and
 /// digest game shapes (same fields, different generated type names).
-
 const std = @import("std");
 const sprts_client = @import("sprts_client");
 const gen = sprts_client.gen;
@@ -77,9 +76,10 @@ fn gameRow(w: *std.Io.Writer, game: anytype) !void {
     const h = home orelse return writeSolo(w, game);
     if (std.mem.eql(u8, a.id, h.id)) return writeSolo(w, game);
     try w.writeAll("  ");
-    try teamChunk(w, a);
+    const show_score = !std.mem.eql(u8, game.state, "pre");
+    try teamChunk(w, a, show_score);
     try w.writeAll(" @ ");
-    try teamChunk(w, h);
+    try teamChunk(w, h, show_score);
     try w.print("  {s}\n", .{game.status});
 }
 
@@ -88,10 +88,10 @@ fn writeSolo(w: *std.Io.Writer, game: anytype) !void {
     try w.print("  {s}  {s}\n", .{ label, game.status });
 }
 
-fn teamChunk(w: *std.Io.Writer, p: anytype) !void {
+fn teamChunk(w: *std.Io.Writer, p: anytype, show_score: bool) !void {
     try w.writeAll(p.abbreviation);
     if (p.record) |record| try w.print(" ({s})", .{record});
-    if (p.score.len > 0) try w.print(" {s}", .{p.score});
+    if (show_score and p.score.len > 0) try w.print(" {s}", .{p.score});
 }
 
 fn pickSide(parts: anytype, want: []const u8, fallback: usize) ?@TypeOf(parts[0]) {

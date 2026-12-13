@@ -46,13 +46,28 @@ pub fn parseXtermIndex(seq: []const u8) ?u8 {
 /// Keep the terminal foreground for near-black ink on dark backgrounds.
 /// Only called on embedded marks, never on a provider's text.
 pub fn writeContrastLine(w: *std.Io.Writer, line: []const u8) !void {
+    try writeMark(w, line, false);
+}
+
+/// On a terminal, thin dots need more contrast than solid browser pixels.
+/// Lift dark colors toward a pastel of the same hue; leave bright ink alone.
+pub fn writeTerminalMark(w: *std.Io.Writer, line: []const u8) !void {
+    try writeMark(w, line, true);
+}
+
+fn writeMark(w: *std.Io.Writer, line: []const u8, comptime terminal: bool) !void {
     var rest = line;
     while (std.mem.indexOf(u8, rest, "\x1b[")) |start| {
         try w.writeAll(rest[0..start]);
         const end = std.mem.indexOfScalarPos(u8, rest, start + 2, 'm') orelse return;
         const seq = rest[start .. end + 1];
-        const idx = parseXtermIndex(seq);
-        if (idx == null or !isDarkXterm(idx.?)) try w.writeAll(seq);
+        if (parseXtermIndex(seq)) |idx| {
+            if (terminal and luma(idx) < 1450000) {
+                const rgb = xtermRgb(idx);
+                const lift: u16 = @intCast(145 - luma(idx) / 10000);
+                try w.print("\x1b[38;2;{d};{d};{d}m", .{ @min(rgb[0] + lift, 255), @min(rgb[1] + lift, 255), @min(rgb[2] + lift, 255) });
+            } else if (!isDarkXterm(idx)) try w.writeAll(seq);
+        } else try w.writeAll(seq);
         rest = rest[end + 1 ..];
     }
     try w.writeAll(rest);
