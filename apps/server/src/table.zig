@@ -416,96 +416,13 @@ pub const Table = struct {
     }
 };
 
-/// Art rows are braille: 3 bytes per glyph but one terminal cell each, so
-/// byte-based slicing would split glyphs and break the rules. Pads by
-/// visible cells; the tool guarantees single-cell glyphs.
-/// RGB for an xterm-256 index: indices 16-231 are the 6x6x6 cube over
-/// (0,95,135,175,215,255), 232-255 the grayscale ramp. Indices 0-15 are
-/// terminal-themed; marks never use them, and they read as dark here so
-/// they get filtered.
-fn xtermRgb(idx: u8) [3]u16 {
-    if (idx >= 232) {
-        const v: u16 = 8 + 10 * @as(u16, idx - 232);
-        return .{ v, v, v };
-    }
-    if (idx >= 16) {
-        const levels = [_]u16{ 0, 95, 135, 175, 215, 255 };
-        const k: usize = idx - 16;
-        return .{ levels[k / 36], levels[(k / 6) % 6], levels[k % 6] };
-    }
-    return .{ 0, 0, 0 };
-}
-
-/// Band-pass for logo ink. `isDarkXterm` (below) drops near-black runs
-/// unreadable on dark terminals; `isLightXterm` drops near-white runs
-/// unreadable on light backgrounds (our light-theme paper #f4f1e8).
-/// Mid colors (team reds, blues, oranges) pass both filters untouched,
-/// so most logo color survives while no run is ever invisible.
-fn isLightXterm(idx: u8) bool {
-    const rgb = xtermRgb(idx);
-    const luma = 2126 * @as(u32, rgb[0]) + 7152 * @as(u32, rgb[1]) + 722 * @as(u32, rgb[2]);
-    return luma > 2000000;
-}
-
-/// True when an xterm color is too dark to read on a dark terminal
-/// background (gruvbox-dark and friends): near-black logo ink rendered
-/// in SGR black is invisible, while the terminal foreground (mono mark)
-/// always reads. Threshold is relative luminance below ~48/255.
-fn isDarkXterm(idx: u8) bool {
-    const rgb = xtermRgb(idx);
-    // Rec. 709 luma, integer math: 2126*R + 7152*G + 722*B < 48*10000.
-    const luma = 2126 * @as(u32, rgb[0]) + 7152 * @as(u32, rgb[1]) + 722 * @as(u32, rgb[2]);
-    return luma < 480000;
-}
-
-/// Copy a (possibly colored) mark line, dropping SGR `38;5;N` runs whose
-/// palette index is unreadably dark and keeping the glyphs. Other runs
-/// (resets) pass through so open spans still close. Keeps logo ink
-/// visible on dark terminals without regenerating the data files.
-///
-/// Terminal rule only: backgrounds out there are overwhelmingly dark, so
-/// dark ink drops to the (readable) default foreground while light ink
-/// keeps its color. Light-background terminals invert the problem and
-/// cannot be detected over curl, so no query parameter can fix them —
-/// the assumption is documented here instead of threaded through every
-/// route. HTML takes the stricter band-pass (see `writeArtLineHtml`)
-/// because the page knows both of its themes.
-pub fn writeContrastLine(w: *std.Io.Writer, line: []const u8) !void {
-    var i: usize = 0;
-    while (i < line.len) {
-        if (line[i] == 0x1b and i + 1 < line.len and line[i + 1] == '[') {
-            var j = i + 2;
-            while (j < line.len and line[j] != 'm') : (j += 1) {}
-            if (j >= line.len) return;
-            const seq = line[i .. j + 1];
-            if (parseXtermIndex(seq)) |idx| {
-                if (!isDarkXterm(idx)) try w.writeAll(seq);
-            } else {
-                try w.writeAll(seq);
-            }
-            i = j + 1;
-            continue;
-        }
-        try w.writeByte(line[i]);
-        i += 1;
-    }
-}
-
-/// Parse `ESC[38;5;Nm` into N. Null for resets and anything else.
-fn parseXtermIndex(seq: []const u8) ?u8 {
-    const prefix = "\x1b[38;5;";
-    if (seq.len <= prefix.len or !std.mem.startsWith(u8, seq, prefix)) return null;
-    if (seq[seq.len - 1] != 'm') return null;
-    const digits = seq[prefix.len .. seq.len - 1];
-    if (digits.len == 0 or digits.len > 3) return null;
-    var n: u16 = 0;
-    for (digits) |c| {
-        if (c < '0' or c > '9') return null;
-        n = n * 10 + (c - '0');
-    }
-    if (n > 255) return null;
-    return @intCast(n);
-}
+// The terminal and browser use the same palette as the TUI. HTML also
+// filters near-white ink because the page can switch to a light theme.
+const xtermRgb = core.ink.xtermRgb;
+const isDarkXterm = core.ink.isDarkXterm;
+const isLightXterm = core.ink.isLightXterm;
+const parseXtermIndex = core.ink.parseXtermIndex;
+pub const writeContrastLine = core.ink.writeContrastLine;
 
 /// Copy a colored mark line to HTML: each SGR `38;5;N` run becomes an
 /// rgb span, resets close the open span. Glyph bytes escape via `esc`.

@@ -662,9 +662,8 @@ pub fn gameMarks(
 /// WITH marks render (the server scans participants and keeps the first
 /// two marked sides), side by side with a 2-cell gap when the pair fits
 /// in `cols`, stacked otherwise. Full height like the server (no cap).
-/// Color on resolves the color sidecar and strips its SGR runs (the TUI
-/// owns its own palette, so mark escapes never reach the frame); color
-/// off takes the mono mark. A side with no mark is skipped, so unknown
+/// Color uses the same contrast filter as curl. Monochrome reads the
+/// plain mark directly. A side with no mark is skipped, so unknown
 /// abbrevs yield zero rows. Caller frees each row and the slice.
 pub fn gameMarksList(
     allocator: Allocator,
@@ -673,30 +672,12 @@ pub fn gameMarksList(
     color: bool,
     cols: usize,
 ) ![][]u8 {
-    var chosen: [2][]const u8 = undefined;
-    var n_chosen: usize = 0;
-    for (abbrs) |abbr| {
-        if (n_chosen == chosen.len) break;
-        const has = if (color)
-            core.art.teamArtColor(league, abbr, .xs) orelse
-                core.art.teamArt(league, abbr, .xs)
-        else
-            core.art.teamArt(league, abbr, .xs);
-        if (has != null) {
-            chosen[n_chosen] = abbr;
-            n_chosen += 1;
-        }
-    }
-    var sides: [2]std.ArrayList([]u8) = .{ .empty, .empty };
+    // Borrow rows from the embedded marks until the final card is laid out.
+    var sides: [2]std.ArrayList([]const u8) = .{ .empty, .empty };
+    defer for (&sides) |*side| side.deinit(allocator);
     var widths: [2]usize = .{ 0, 0 };
     var n: usize = 0;
-    errdefer {
-        for (&sides) |*side| {
-            for (side.items) |row| allocator.free(row);
-            side.deinit(allocator);
-        }
-    }
-    for (chosen[0..n_chosen]) |abbr| {
+    for (abbrs) |abbr| {
         if (n == sides.len) break;
         const raw = if (color)
             core.art.teamArtColor(league, abbr, .xs) orelse
@@ -704,24 +685,11 @@ pub fn gameMarksList(
         else
             core.art.teamArt(league, abbr, .xs);
         const mark = raw orelse continue;
-        var stripped: std.Io.Writer.Allocating = .init(allocator);
-        defer stripped.deinit();
-        try core.art.stripSgr(&stripped.writer, mark);
-        const blob = try stripped.toOwnedSlice();
-        defer allocator.free(blob);
-        var collected: std.ArrayList([]const u8) = .empty;
-        defer collected.deinit(allocator);
-        var lines = std.mem.splitScalar(u8, blob, '\n');
-        while (lines.next()) |line| try collected.append(allocator, line);
-        // Drop only the trailing empty from the file's final newline;
-        // interior blanks are real logo rows.
-        if (collected.items.len > 0 and collected.items[collected.items.len - 1].len == 0)
-            _ = collected.pop();
-        // Full height like the server: every logo row renders (checked-in
-        // xs marks are ~4 rows; the scroll window owns overflow).
-        for (collected.items) |line| {
+        var lines = std.mem.splitScalar(u8, mark, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 and lines.peek() == null) break;
             widths[n] = @max(widths[n], core.art.countCells(line));
-            try sides[n].append(allocator, try allocator.dupe(u8, line));
+            try sides[n].append(allocator, line);
         }
         if (sides[n].items.len == 0) continue;
         n += 1;
@@ -743,20 +711,23 @@ pub fn gameMarksList(
                     while (g < gap) : (g += 1) try row.writer.writeByte(' ');
                 }
                 const line = if (r < sides[i].items.len) sides[i].items[r] else "";
-                try row.writer.writeAll(line);
+                try core.ink.writeContrastLine(&row.writer, line);
                 var pad: usize = widths[i] - core.art.countCells(line);
                 while (pad > 0) : (pad -= 1) try row.writer.writeByte(' ');
             }
-            try out.append(allocator, try allocator.dupe(u8, std.mem.trimEnd(u8, row.written(), " ")));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try allocator.dupe(u8, std.mem.trimEnd(u8, row.written(), " ")));
         }
     } else {
         for (sides[0..n]) |side| {
-            for (side.items) |line| try out.append(allocator, try allocator.dupe(u8, line));
+            try out.ensureUnusedCapacity(allocator, side.items.len);
+            for (side.items) |line| {
+                var row: std.Io.Writer.Allocating = .init(allocator);
+                defer row.deinit();
+                try core.ink.writeContrastLine(&row.writer, line);
+                out.appendAssumeCapacity(try row.toOwnedSlice());
+            }
         }
-    }
-    for (sides[0..n]) |*side| {
-        for (side.items) |row| allocator.free(row);
-        side.deinit(allocator);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -999,16 +970,39 @@ pub fn autoLabel(auto_refresh: bool, view: ViewTag) []const u8 {
 /// short hint line so the footer never wraps.
 pub fn renderFooter(w: *std.Io.Writer, ctx: ViewContext) !void {
     const auto = autoLabel(ctx.auto_refresh, ctx.view);
-    if (ctx.err) |msg| try w.print("ERROR: {s}\n", .{msg});
-    if (ctx.term_cols < narrow_term_cols) {
-        try w.print("{s} · auto:{s} · j/k · q quit\n", .{ ctx.age_text, auto });
-        return;
+    if (ctx.err) |msg| {
+        try w.writeAll("ERROR: ");
+        const end, const cut = fitEnd(msg, ctx.term_cols -| 7);
+        try writeSanitized(w, msg[0..end]);
+        if (cut) try w.writeAll("…");
+        try w.writeByte('\n');
     }
-    try w.print("{s} · auto:{s} · j/k move · ", .{ ctx.age_text, auto });
-    if (ctx.view == .board) try w.writeAll("h/l day · ");
-    try w.writeAll("enter open · s standings · / filter · r refresh · a auto · ? help ·");
-    if (ctx.view == .game) try w.writeAll(" b back ·");
-    try w.writeAll(" q quit\n");
+    // The footer is painted on the last terminal row. Reserve quit before
+    // adding hints so a refresh never wraps and scrolls the board away.
+    const quit = "q quit";
+    var left = ctx.term_cols -| quit.len;
+    const status_width = "auto:  ".len + auto.len;
+    if (ctx.age_text.len > 0 and ctx.age_text.len + 2 + status_width <= left) {
+        try w.print("{s}  ", .{ctx.age_text});
+        left -= ctx.age_text.len + 2;
+    }
+    if (status_width <= left) {
+        try w.print("auto:{s}  ", .{auto});
+        left -= status_width;
+    }
+    const context = switch (ctx.view) {
+        .board => "h/l day",
+        .game, .team, .standings => "b back",
+        .leagues => "",
+    };
+    const hints = [_][]const u8{ "? help", context, "enter open", "j/k move", "/ filter", "r refresh", "a auto", "s standings" };
+    for (hints, 0..) |hint, i| {
+        if (i > 0 and ctx.term_cols < narrow_term_cols) break;
+        if (hint.len == 0 or hint.len + 2 > left) continue;
+        try w.print("{s}  ", .{hint});
+        left -= hint.len + 2;
+    }
+    try w.writeAll(quit ++ "\n");
 }
 
 pub fn renderHelp(w: *std.Io.Writer) !void {
@@ -2799,6 +2793,19 @@ test "help overlay documents every required key" {
     }
 }
 
+test "footer fits the available columns across views" {
+    for ([_]ViewTag{ .board, .game, .team, .leagues, .standings }) |view| {
+        for ([_]usize{ 24, 40, 60, 80, 100, 140 }) |cols| {
+            var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer out.deinit();
+            try renderFooter(&out.writer, .{ .view = view, .term_cols = cols, .age_text = "updated 15s ago", .auto_refresh = true, .err = "Could not load the game. Try again later." });
+            var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+            while (lines.next()) |line| try std.testing.expect(textCells(line) <= cols);
+            try std.testing.expect(std.mem.endsWith(u8, out.written(), "q quit\n"));
+        }
+    }
+}
+
 test "footer carries age auto state and the key line" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -2999,7 +3006,7 @@ test "marks show for known teams and vanish for unknown" {
             try std.testing.expect(line.len > 0);
             try std.testing.expect(core.art.countCells(line) > 0);
             try std.testing.expect(std.mem.indexOfScalar(u8, line, 0xE2) != null); // braille glyphs
-            try std.testing.expect(std.mem.indexOf(u8, line, "\x1b") == null);
+            if (!color) try std.testing.expect(std.mem.indexOf(u8, line, "\x1b") == null);
         }
         // One known side still renders its card.
         const one = try gameMarks(std.testing.allocator, "mlb", "PHI", "ZZZ", color, board_cols);
@@ -3012,6 +3019,24 @@ test "marks show for known teams and vanish for unknown" {
         const none = try gameMarks(std.testing.allocator, "mlb", "ZZZ", "QQQ", color, board_cols);
         defer std.testing.allocator.free(none);
         try std.testing.expectEqual(@as(usize, 0), none.len);
+    }
+}
+
+test "team colors preserve the mono glyphs and column widths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]usize{ 10, board_cols }) |cols| {
+        const mono = try gameMarks(arena.allocator(), "mlb", "PHI", "HOU", false, cols);
+        const vivid = try gameMarks(arena.allocator(), "mlb", "PHI", "HOU", true, cols);
+        try std.testing.expectEqual(mono.len, vivid.len);
+        var colored = false;
+        for (mono, vivid) |plain, line| {
+            colored = colored or std.mem.indexOf(u8, line, "\x1b[38;5;") != null;
+            var stripped: std.Io.Writer.Allocating = .init(arena.allocator());
+            try core.art.stripSgr(&stripped.writer, line);
+            try std.testing.expectEqualStrings(plain, stripped.written());
+        }
+        try std.testing.expect(colored);
     }
 }
 
