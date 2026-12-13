@@ -603,34 +603,47 @@ fn homeGameLine(
     if (!view.hasHomeRow(game)) return;
     const href = try domain.gameHref(allocator, league.slug, board_date, game);
     defer allocator.free(href);
-    try w.writeAll("<span class=\"scoreline\">");
-    if (domain.isDuelGame(game)) {
-        // Link the actual sides, not substring matches inside a truncated
-        // terminal row. Scheduled zeroes aren't scores.
-        try w.writeAll("<span class=\"matchup\"><span class=\"slug\">");
+    if (gameIsLive(game)) {
+        const league_href = try homeLeagueHref(allocator, league.slug, board_date);
+        defer allocator.free(league_href);
+        try w.writeAll("<span class=\"scoreline live-row\"><span class=\"slug\"><a href=\"");
+        try escapeInto(w, league_href);
+        try w.writeAll("\">");
         try escapeInto(w, league.slug);
-        try w.writeAll(" </span>");
+        try w.writeAll("</a></span> ");
+    } else try w.writeAll("<span class=\"scoreline\">");
+    if (game.participants.len == 2 and homeTeamAbbr(game.participants[0].abbreviation) and homeTeamAbbr(game.participants[1].abbreviation)) {
+        // Team pages accept abbreviations such as M-OH. The game link
+        // above still uses its ordinal, since a hyphen separates duel slugs.
+        try w.writeAll("<span class=\"matchup\">");
         for (view.orderedSides(game), 0..) |side, i| {
             if (i == 1) try w.writeAll(" <span class=\"dim\">@</span> ");
-            try w.writeAll("<a href=\"/");
-            try escapeInto(w, league.slug);
-            try w.writeByte('/');
-            try escapeInto(w, side.abbreviation);
-            try w.writeAll("\">");
-            try escapeInto(w, side.abbreviation);
-            try w.writeAll("</a> ");
-            const score = if (std.mem.eql(u8, game.state, "pre")) "" else side.score;
-            if (side.winner) try w.writeAll("<strong>");
-            try w.splatByteAll(' ', 3 -| table.textCells(score));
-            try escapeInto(w, score);
-            if (side.winner) try w.writeAll("</strong>");
+            const abbr = side.abbreviation;
+            if (std.ascii.eqlIgnoreCase(abbr, "TBD") or std.ascii.eqlIgnoreCase(abbr, "TBA")) {
+                try w.writeAll("<span class=\"dim\">");
+                try escapeInto(w, abbr);
+                try w.writeAll("</span> ");
+            } else {
+                try w.writeAll("<a href=\"/");
+                try escapeInto(w, league.slug);
+                try w.writeByte('/');
+                try escapeInto(w, abbr);
+                try w.writeAll("\">");
+                try escapeInto(w, abbr);
+                try w.writeAll("</a> ");
+            }
+            try w.writeAll("<span class=\"tally\">");
+            if (!std.mem.eql(u8, game.state, "pre")) {
+                if (side.winner) try w.writeAll("<strong>");
+                try escapeInto(w, side.score);
+                if (side.winner) try w.writeAll("</strong>");
+            }
+            try w.writeAll("</span>");
         }
         try w.writeAll("</span>");
     } else {
-        // Events and athlete duels have no routable team pair.
-        try w.writeAll("<span class=\"event\"><span class=\"slug\">");
-        try escapeInto(w, league.slug);
-        try w.writeAll(" </span>");
+        // Events and athlete duels need readable names rather than team cells.
+        try w.writeAll("<span class=\"event\">");
         if (game.participants.len == 2) {
             for (view.orderedSides(game), 0..) |side, i| {
                 if (i == 1) try w.writeAll(" v ");
@@ -657,7 +670,13 @@ fn homeGameLine(
     try w.writeAll("</a></span>\n");
 }
 
-// Keep dates on weekly football boards when the kickoff isn't on this day.
+fn homeTeamAbbr(abbr: []const u8) bool {
+    if (abbr.len == 0 or !std.ascii.isAlphanumeric(abbr[0]) or !std.ascii.isAlphanumeric(abbr[abbr.len - 1])) return false;
+    for (abbr) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    return true;
+}
+
+// Drop the date prefix only when the status and the selected day agree.
 fn sameDisplayDay(label: []const u8, day: []const u8) bool {
     if (label.len == 0 or day.len != 10) return false;
     if (std.mem.eql(u8, label, view.shortDate(day))) return true;
@@ -2620,7 +2639,7 @@ test "page style keeps plain navigation and wraps narrow scoreboards" {
     // Plaintext nav: bare inline links, never button chrome.
     try std.testing.expect(std.mem.indexOf(u8, page_style, "min-height:44px") == null);
     try std.testing.expect(std.mem.indexOf(u8, page_style, "border:1px") == null);
-    try std.testing.expect(std.mem.indexOf(u8, page_style, ".scoreline{display:flex;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_style, ".scoreline{display:grid;") != null);
     try std.testing.expect(std.mem.indexOf(u8, page_style, "flex-wrap:wrap") != null);
     // The page must never scroll sideways: output is borderless, so pre
     // wraps and narrow screens get a smaller face instead of a scrollbar
@@ -3599,14 +3618,15 @@ test "live HTML home stays on the compact board and labels a failed league" {
     _ = try std.unicode.Utf8View.init(page);
 }
 
-test "home links full abbreviations, omits pregame zeros and keeps other kickoff dates" {
+test "home links hyphenated team abbreviations without changing ordinal game links" {
     const arena = std.testing.allocator;
     var board = testBoard();
     var game = board.games[1];
     game.status = "9/7 - 8:20 PM EDT";
+    game.slug = "event-2";
     game.participants = &.{
-        .{ .id = "1", .abbreviation = "TULANE", .name = "Tulane", .score = "0", .winner = false, .home_away = "home" },
-        .{ .id = "2", .abbreviation = "TUL", .name = "Tulsa", .score = "0", .winner = false, .home_away = "away" },
+        .{ .id = "193", .abbreviation = "M-OH", .name = "Miami (OH) RedHawks", .score = "0", .winner = false, .home_away = "home" },
+        .{ .id = "48", .abbreviation = "DEL", .name = "Delaware Blue Hens", .score = "0", .winner = false, .home_away = "away" },
     };
     var event = board.games[0];
     event.name = "Monza <race>";
@@ -3616,10 +3636,11 @@ test "home links full abbreviations, omits pregame zeros and keeps other kickoff
     const results = [_]provider.LeagueResult{.{ .league = leagues.find("ncaaf").?, .board = board }};
     const page = try homeHtmlLive(arena, "example.test", &results, board.date, true, true);
     defer arena.free(page);
-    const away = std.mem.indexOf(u8, page, "<a href=\"/ncaaf/TUL\">TUL</a>").?;
-    const home_team = std.mem.indexOf(u8, page, "<a href=\"/ncaaf/TULANE\">TULANE</a>").?;
+    const away = std.mem.indexOf(u8, page, "<a href=\"/ncaaf/DEL\">DEL</a>").?;
+    const home_team = std.mem.indexOf(u8, page, "<a href=\"/ncaaf/M-OH\">M-OH</a>").?;
     try std.testing.expect(away < home_team);
-    try std.testing.expect(std.mem.indexOf(u8, page[away..home_team], "0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "/ncaaf/2026-09-06/event-2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<span class=\"tally\">0</span>") == null);
     try std.testing.expect(std.mem.indexOf(u8, page, "9/7 - 8:20 PM ET") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "Monza &lt;race&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "Final &amp; official") != null);
@@ -3847,9 +3868,9 @@ test "home html game lines use sibling anchors, never nested" {
     }
     const visible_slice = try visible.toOwnedSlice();
     defer std.testing.allocator.free(visible_slice);
-    try std.testing.expect(std.mem.indexOf(u8, visible_slice, "mlb CLE   9 @ BAL   5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, visible_slice, "mlb CLE 9 @ BAL 5") != null);
     try std.testing.expect(std.mem.indexOf(u8, visible_slice, "Bot 7th") != null);
-    try std.testing.expect(std.mem.indexOf(u8, visible_slice, "nba TRD     @ FRT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, visible_slice, "TRD  @ FRT") != null);
     _ = try std.unicode.Utf8View.init(page);
 }
 
@@ -5196,7 +5217,7 @@ test "dated home skips fully-skipped sections without stray blanks" {
     // header immediately followed by its single game row. Page-wide
     // widths count the stub board's slug (`ncaam`), so the slug column
     // is 5 wide here.
-    try std.testing.expect(std.mem.indexOf(u8, dated, "mlb   TB    1 @ ATL   3 ✓       Final\n\nNFL  09-10\nnfl   SF   27 @ LAR   7 ✓       Final\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dated, "mlb   TB    1 @ ATL   3 ✓        Final\n\nNFL  09-10\nnfl   SF   27 @ LAR   7 ✓        Final\n") != null);
     // The skipped section leaves no header and no extra breather behind.
     try std.testing.expect(std.mem.indexOf(u8, dated, "NCAAM") == null);
     try std.testing.expect(std.mem.indexOf(u8, dated, "NCAA Men") == null);

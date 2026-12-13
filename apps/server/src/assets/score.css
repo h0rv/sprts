@@ -73,7 +73,10 @@ nav .theme-toggle{margin-left:auto;margin-right:0}
 .section{display:flex;align-items:center;gap:14px;margin:28px 0 8px;font:500 14px/1.5 system-ui,sans-serif}
 .section::after{content:"";height:1px;flex:1;background:var(--line)}
 .section .live::before{content:"";display:inline-block;width:6px;height:6px;background:currentColor;border-radius:50%;margin:0 7px 2px 0}
-.scoreline{display:flex;align-items:baseline;justify-content:space-between;gap:0 1ch;flex-wrap:wrap;line-height:1.5;padding:5px 0}
+.scoreline{display:grid;grid-template-columns:minmax(0,1fr) fit-content(19ch);align-items:baseline;column-gap:.5ch;line-height:1.5;padding:5px 0}
+.scoreline.live-row{grid-template-columns:9ch minmax(0,1fr) fit-content(19ch)}
+.scoreline:has(.matchup){grid-template-columns:minmax(21ch,1fr) fit-content(19ch)}
+.scoreline.live-row:has(.matchup){grid-template-columns:9ch minmax(21ch,1fr) fit-content(19ch)}
 /* Extend the primary link over the row, keeping team links above it. */
 .game-row,.schedule-row{display:flow-root}
 .link-row{display:inline-block;width:100%;vertical-align:top}
@@ -81,15 +84,16 @@ nav .theme-toggle{margin-left:auto;margin-right:0}
 :is(.scoreline,.league-link,.section:has(a),.game-row,.schedule-row,.link-row){position:relative;isolation:isolate}
 :is(.scoreline,.league-link,.section:has(a),.game-row,.schedule-row,.link-row):is(:hover,:focus-within){background:var(--hover)}
 :is(.scoreline,.league-link,.link-row)>a::after,.game-row :is(a[id^="game-"],.game-target)::after{content:"";position:absolute;inset:0;z-index:1}
-.matchup a,.game-row a:not([id^="game-"],.game-target){position:relative;z-index:2}
-.scoreline>a{color:var(--muted);margin:-5px 0 -5px auto;padding:5px 0;font-size:.94em;font-weight:normal;text-align:right;min-width:10ch}
-.matchup{white-space:pre-wrap}
-.matchup a{display:inline-block;min-width:4ch;color:var(--ink);font-weight:bold}
+.slug a,.matchup a,.game-row a:not([id^="game-"],.game-target){position:relative;z-index:2}
+.scoreline>a{color:var(--muted);margin:-5px 0;padding:5px 0;font-size:.94em;font-weight:normal;text-align:right;min-width:0;overflow-wrap:break-word}
+.matchup{display:grid;grid-template-columns:6ch 3ch 1ch 6ch 3ch;column-gap:.5ch;align-items:baseline;overflow-wrap:anywhere}
+.matchup a{justify-self:start;color:var(--ink);font-weight:bold}
+.matchup .tally{text-align:right}
 .matchup strong{color:var(--win)}
-.scoreline:has(.live) .matchup{color:var(--live)}
-.slug{display:none}
-.scoreline:has(.live) .slug{display:inline-block;min-width:6ch;color:var(--muted);font-size:.88em}
-.event{line-height:1.5;overflow-wrap:anywhere}
+.live-row .tally{color:var(--live)}
+.slug{font-size:.88em}
+.slug a{color:var(--muted);font-weight:normal}
+.event{min-width:0;overflow-wrap:anywhere}
 .league-link{display:block;white-space:pre-wrap;line-height:2.1}
 .league-link a{color:var(--ink);font-weight:normal}
 .daily a:hover,.dates a:hover,.section a:hover .dim{color:var(--link)}

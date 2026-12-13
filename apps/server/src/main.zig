@@ -151,6 +151,7 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             const day = try server_app.tz.resolveDay(arena, home_route.date, now_s, zone);
             const today = try server_app.tz.resolveDay(arena, null, now_s, zone);
             const boards = try adapter.fetchAllCached(arena, cache, day, today, cache.now());
+            try server_app.daily.Day.init(day, today, zone).leagues(arena, boards);
             const color = home_route.color orelse color_default;
             const body = switch (format) {
                 .text => if (home_route.oneline)
@@ -306,6 +307,7 @@ fn handleRequest(allocator: std.mem.Allocator, io: std.Io, request: *std.http.Se
             // Shared fan-out with home: same per-league cache entries,
             // fetch-once-per-window across home/board/digest.
             const results = try adapter.fetchAllCached(arena, cache, day, today, cache.now());
+            try server_app.daily.Day.init(day, today, zone).leagues(arena, results);
             var sections = try arena.alloc(server_app.digest.DigestSection, results.len);
             for (results, 0..) |result, i| sections[i] = .{ .league = result.league, .board = result.board };
             cache_state = "n/a";

@@ -8,6 +8,10 @@ import { createServer } from 'node:http';
 import { chromium } from 'playwright-core';
 
 const date = '2026-09-06T17:10Z';
+const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/New_York', dateStyle: 'short' }).format(new Date());
+const shiftedDay = days => new Date(Date.parse(`${today}T00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+const yesterday = shiftedDay(-1);
+const later = shiftedDay(9);
 const status = { type: { state: 'in', shortDetail: 'Bot 7th' } };
 const teams = ['ATL', 'PHI', 'NYM', 'BOS', 'HOU', 'LAD'].map((abbreviation, i) => ({
   id: String(i + 1), abbreviation, displayName: abbreviation,
@@ -29,7 +33,7 @@ function match(id, away, home, status, scores, situation) {
   const competitors = [away, home].map((abbreviation, i) => ({
     homeAway: i ? 'home' : 'away', score: String(scores[i]),
     winner: status.type.state === 'post' && scores[i] > scores[1 - i],
-    team: { id: i ? 'h' : 'a', abbreviation, displayName: names[abbreviation] },
+    team: { id: i ? 'h' : 'a', abbreviation, displayName: names[abbreviation] ?? abbreviation },
   }));
   return { id, date, status, name: `${away} at ${home}`, competitions: [{ id, date, status, competitors, situation }] };
 }
@@ -137,6 +141,22 @@ async function recordPreview(page, base, output) {
   }
 }
 
+const atDate = (event, start) => ({ ...event, date: start, competitions: event.competitions.map(competition => ({ ...competition, date: start })) });
+const liveSoccer = { type: { state: 'in', shortDetail: "24'" } };
+const twoLeagues = {
+  '/eng.1/': match('401', 'AVL', 'COV', liveSoccer, [2, 0]),
+  '/ger.1/': match('402', 'MUN', 'TSG', liveSoccer, [0, 1]),
+};
+const scheduled = { type: { state: 'pre', shortDetail: '1:30 PM EST' } };
+const delaware = atDate(match('403', 'DEL', 'M-OH', scheduled, [0, 0]), `${today}T18:30Z`);
+const otherBowl = atDate(match('404', 'BOWL', 'FUTR', scheduled, [0, 0]), `${later}T18:30Z`);
+const golfDate = `${yesterday}T17:00Z`;
+const golfStatus = { type: { state: 'in', shortDetail: 'Round 4 - In Progress' } };
+const tournament = { id: '405', name: 'PGA Tour Q-School presented by Korn Ferry', date: golfDate, status: golfStatus,
+  competitions: [{ id: '405', date: golfDate, status: golfStatus, competitors: [1, 2, 3].map(i => ({
+    id: `golfer-${i}`, order: i, athlete: { displayName: `Golfer ${i}` },
+  })) }] };
+
 const upstream = createServer((req, res) => {
   const endpoint = req.url.split('?')[0].split('/').at(-1);
   res.setHeader('Content-Type', 'application/json');
@@ -146,6 +166,13 @@ const upstream = createServer((req, res) => {
     res.end(JSON.stringify({ header: { competitions: nbaGame.competitions }, plays: nbaPlays }));
   } else if (req.url.includes('/nfl/') && endpoint === 'summary') {
     res.end(JSON.stringify({ header: { competitions: nflGame.competitions } }));
+  } else if (endpoint === 'scoreboard' && req.url.includes('/college-football/')) {
+    res.end(JSON.stringify({ events: [delaware, otherBowl] }));
+  } else if (endpoint === 'scoreboard' && req.url.includes('/golf/')) {
+    res.end(JSON.stringify({ events: [tournament] }));
+  } else if (endpoint === 'scoreboard' && Object.keys(twoLeagues).some(league => req.url.includes(league))) {
+    const league = Object.keys(twoLeagues).find(league => req.url.includes(league));
+    res.end(JSON.stringify({ events: [atDate(twoLeagues[league], `${today}T17:10Z`)] }));
   } else if (endpoint === 'scoreboard' && req.url.includes('/nfl/')) {
     res.end(JSON.stringify({ events: req.url.includes('dates=20260906') ? [nflGame] : events.map(event => ({ ...event, status: final,
       competitions: [{ ...event.competitions[0], status: final }] })) }));
@@ -179,6 +206,21 @@ try {
       await page.setViewportSize({ width, height: 900 });
       const result = await page.evaluate(measure);
       assert.deepEqual(result.errors, [], `${path} at ${width}px: ${result.errors[0]}`);
+      if (path === '/') {
+        const liveRows = page.locator('.live-row').filter({ has: page.locator('.slug', { hasText: /^(epl|bundesliga)$/ }) });
+        assert.equal(await liveRows.count(), 2);
+        assert.equal(await page.getByRole('link', { name: 'bundesliga', exact: true }).getAttribute('href'), `/bundesliga?date=${today}`);
+        const columns = await liveRows.evaluateAll(rows => rows.map(row => [...row.querySelectorAll('.matchup > *, .scoreline > a')].map(cell => {
+          const rect = cell.getBoundingClientRect();
+          return cell.matches('a') && cell.parentElement === row ? rect.right : rect.left;
+        })));
+        assert.deepEqual(columns[0], columns[1], `live score columns at ${width}px`);
+        const del = page.locator('.scoreline').filter({ has: page.getByRole('link', { name: 'M-OH', exact: true }) });
+        assert.match(await del.textContent(), /DEL\s+@\s+M-OH/);
+        assert.deepEqual(await del.locator('.tally').allTextContents(), ['', '']);
+        assert.equal(await page.getByRole('link', { name: 'FUTR', exact: true }).count(), 0);
+        assert.equal(await page.locator('.live-row .event').filter({ hasText: 'PGA Tour Q-School' }).count(), 1);
+      }
       if (path === '/mlb') assert(result.rows === 12 && result.spaces > 24, 'missing paired logos or ragged padding');
       if (path === '/mlb/PHI') assert.equal(result.rows, 4, 'missing team logo');
       if (targets[path]) {
@@ -205,6 +247,18 @@ try {
       }
     }
   }
+  await page.goto(`http://127.0.0.1:${port}/?date=${today}`);
+  const college = page.getByRole('link', { name: 'NCAA Football', exact: true });
+  await college.click();
+  assert.match(page.url(), /\/ncaaf\?date=/);
+  assert.match(await page.locator('main pre').textContent(), /FUTR/, 'league page should keep future games');
+  await page.goto(`http://127.0.0.1:${port}/?date=${yesterday}`);
+  assert.equal(await page.getByText('Live now', { exact: true }).count(), 0);
+  assert.equal(await page.locator('.live-row').count(), 0);
+  assert.equal(await page.getByText('PGA Tour Q-School', { exact: false }).count(), 0);
+  const digest = await page.request.get(`http://127.0.0.1:${port}/all?date=${today}`, { headers: { Accept: 'text/plain' } });
+  assert.doesNotMatch(await digest.text(), /FUTR/, 'the daily digest should skip future games');
+
   const live = await browser.newPage();
   await live.clock.install();
   const liveUrl = `http://127.0.0.1:${port}/mlb`;

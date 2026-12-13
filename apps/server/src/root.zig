@@ -13,6 +13,7 @@ pub const view = @import("view.zig");
 pub const native_cache = @import("native_cache.zig");
 pub const stream = @import("stream.zig");
 pub const digest = @import("digest.zig");
+pub const daily = @import("daily.zig");
 pub const tour = @import("tour.zig");
 pub const fonts = @import("fonts.zig");
 pub const calendar = @import("calendar.zig");
@@ -33,6 +34,7 @@ test {
     _ = native_cache;
     _ = stream;
     _ = digest;
+    _ = daily;
     _ = tour;
     _ = fonts;
     _ = calendar;

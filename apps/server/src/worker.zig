@@ -50,6 +50,7 @@ const spec = @import("spec.zig");
 const provider = @import("provider.zig");
 const edge = @import("edge_cache.zig");
 const digest = @import("digest.zig");
+const daily = @import("daily.zig");
 const stream = @import("stream.zig");
 const tz = @import("tz.zig");
 const tour = @import("tour.zig");
@@ -185,9 +186,12 @@ pub fn fetch(request: *workers.Request, env: *workers.Env, _: *workers.Context) 
                 .transport = transport_state.asTransport(),
                 .clock = workerClock,
             };
-            const day = try tz.resolveDay(alloc, home_route.date, epochSecondsNow(), zone);
+            const epoch_s = epochSecondsNow();
+            const day = try tz.resolveDay(alloc, home_route.date, epoch_s, zone);
+            const today = try tz.resolveDay(alloc, null, epoch_s, zone);
             const boards = try adapter.fetchAll(alloc, day);
             defer provider.EspnAdapter.releaseAll(boards);
+            try daily.Day.init(day, today, zone).leagues(alloc, boards);
             const color = home_route.color orelse try colorDefault(env);
             const body = switch (format) {
                 .text => if (home_route.oneline)
@@ -1398,6 +1402,8 @@ fn serveAll(
         .clock = workerClock,
     };
     const day = try tz.resolveDay(alloc, route.date, epoch_s, zone);
+    const today = try tz.resolveDay(alloc, null, epoch_s, zone);
+    const daily_view = daily.Day.init(day, today, zone);
     // Digest-level edge entry: /all fans out one normalized fetch per
     // league (~20 subrequests), and Workers Free allows 50 per invocation,
     // so per-league edge traffic would blow the budget — the old code did
@@ -1434,7 +1440,9 @@ fn serveAll(
         try std.fmt.allocPrint(alloc, "{s}/dated", .{tag})
     else
         tag;
-    const digest_key = try edge.boardKey(alloc, "all", day, variant_tag);
+    // A date that just ended must not reuse a response with live games.
+    const daily_tag = if (daily_view.is_today) try std.fmt.allocPrint(alloc, "{s}/today", .{variant_tag}) else variant_tag;
+    const digest_key = try edge.boardKey(alloc, "all", day, daily_tag);
     const fresh_key = try edge.freshKey(alloc, digest_key, epoch_s, false);
     const cache = workers.Cache.default();
     // Fresh hit: same 30s bucket, so age < 30s. Serve the stored render.
@@ -1453,7 +1461,7 @@ fn serveAll(
             sections[i].board = null;
             continue;
         };
-        sections[i].board = board;
+        sections[i].board = try daily_view.board(alloc, board);
     }
     const body = switch (format) {
         .text => if (route.oneline)

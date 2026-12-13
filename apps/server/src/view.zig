@@ -1564,14 +1564,15 @@ pub fn homeGameTail(allocator: std.mem.Allocator, w: *std.Io.Writer, date: []con
 }
 
 fn writeHomeTime(allocator: std.mem.Allocator, w: *std.Io.Writer, date: []const u8, rest: []const u8) !void {
-    // A full M/D like 12/13 needs five columns plus a gap before kickoff.
-    try table.writeCell(w, date, if (date.len == 5) 6 else 5, null, false);
+    // Reserve five cells for M/D, then a gap. Short dates should not
+    // move the kickoff time or need leading zeroes.
+    try table.writeCell(w, date, 6, null, false);
     const norm = try tz.normalizeEastern(allocator, rest);
     defer allocator.free(norm);
     try w.writeAll(norm);
 }
 
-test "scheduled games leave room between a December date and kickoff" {
+test "short and long schedule dates put kickoff times in the same column" {
     const game: domain.Game = .{
         .id = "1",
         .name = "KC at CIN",
@@ -1583,9 +1584,18 @@ test "scheduled games leave room between a December date and kickoff" {
             .{ .id = "2", .name = "Bengals", .abbreviation = "CIN", .score = "0", .winner = false },
         },
     };
-    const row = (try homeGameLine(std.testing.allocator, core.leagues.find("nfl").?, game, 3, 3)).?;
-    defer std.testing.allocator.free(row);
+    const allocator = std.testing.allocator;
+    const league = core.leagues.find("nfl").?;
+    const row = (try homeGameLine(allocator, league, game, 3, 3)).?;
+    defer allocator.free(row);
+    var short_date = game;
+    short_date.starts_at = "2027-01-01T18:00Z";
+    short_date.status = "1/1 - 1:00 PM EST";
+    const short_row = (try homeGameLine(allocator, league, short_date, 3, 3)).?;
+    defer allocator.free(short_row);
     try std.testing.expect(std.mem.endsWith(u8, row, "12/13 1:00 PM ET"));
+    try std.testing.expect(std.mem.endsWith(u8, short_row, "1/1   1:00 PM ET"));
+    try std.testing.expectEqual(std.mem.indexOf(u8, row, "1:00 PM ET").?, std.mem.indexOf(u8, short_row, "1:00 PM ET").?);
     try std.testing.expect(std.mem.find(u8, row, "0 @") == null);
 }
 

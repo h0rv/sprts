@@ -1250,7 +1250,7 @@ test "dated digest skips nothing-to-show sections without stray blanks" {
     // immediately followed by its single game row (no blank after header).
     // Page-wide widths count the stub board's slug (`ncaam`), so the slug
     // column is 5 wide here.
-    try std.testing.expect(std.mem.indexOf(u8, dated, "mlb   TB    1 @ ATL   3 \xe2\x9c\x93       Final\n\nNFL  09-10\nnfl   SF   27 @ LAR   7 \xe2\x9c\x93       Final\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dated, "mlb   TB    1 @ ATL   3 \xe2\x9c\x93        Final\n\nNFL  09-10\nnfl   SF   27 @ LAR   7 \xe2\x9c\x93        Final\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, dated, "NCAAM") == null);
     try std.testing.expect(std.mem.indexOf(u8, dated, "NCAA Men") == null);
     try std.testing.expect(std.mem.indexOf(u8, dated, "\n\n\n") == null);
