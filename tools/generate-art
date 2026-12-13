@@ -28,7 +28,7 @@ from pathlib import Path
 
 import art_convert
 from art_convert import SIZES
-from art_sources import get_source
+from art_sources import compact, get_source
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ART_DIR = REPO_ROOT / "packages/core/src/art"
@@ -226,12 +226,16 @@ def main() -> None:
             teams = [t for t in teams if t.abbreviation.upper() == args.team.upper()]
         print(f"{league}: {len(teams)} teams", file=sys.stderr)
         for team in teams:
-            try:
-                gray, rgba = art_convert.load_both(team.logo_path, team.logo_url)
-                time.sleep(0.2)  # be polite to the unofficial API
-            except Exception as e:  # noqa: BLE001 -- one bad logo must not kill a 1700-team run
-                print(f"warn: {league}/{team.abbreviation} fetch/decode failed: {e}", file=sys.stderr)
-                continue
+            redraw = compact.MARKS.get((league, team.abbreviation)) if source.name == "espn" else None
+            if redraw is not None:
+                gray, rgba = compact.images(redraw)
+            else:
+                try:
+                    gray, rgba = art_convert.load_both(team.logo_path, team.logo_url)
+                    time.sleep(0.2)  # be polite to the unofficial API
+                except Exception as e:  # noqa: BLE001 -- one bad logo must not kill a 1700-team run
+                    print(f"warn: {league}/{team.abbreviation} fetch/decode failed: {e}", file=sys.stderr)
+                    continue
             art = {size: art_convert.to_braille(gray, w) for (size, w) in SIZES}
             if any(not rows or not any(r.strip(art_convert.BLANK) for r in rows) for rows in art.values()):
                 print(f"warn: {league}/{team.abbreviation} converted to blank, skipping", file=sys.stderr)

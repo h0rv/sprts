@@ -3,6 +3,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 import art_convert as art
+from art_sources import compact
 
 
 def test_two_tone_mark_keeps_black_pixels() -> None:
@@ -26,6 +27,20 @@ def test_white_mark_uses_alpha_and_matches_black_mark(tmp_path: Path) -> None:
         return mono
 
     assert draw("white") == draw("black")
+
+
+def test_compact_scoreboard_keeps_each_dot_including_light_strokes() -> None:
+    for rows in compact.MARKS.values():
+        gray, rgba = compact.images(rows)
+        mono = art.to_braille(gray, 14)
+        color = art.to_braille_color(gray, rgba, 14)
+        assert mono == [art.strip_sgr(row) for row in color]
+        assert len(mono) == 4
+        for y, row in enumerate(rows):
+            for x, dot in enumerate(row.ljust(28)):
+                cell = mono[y // 4].ljust(14, art.BLANK)[x // 2]
+                bit = ((1, 8), (2, 16), (4, 32), (64, 128))[y % 4][x % 2]
+                assert bool(ord(cell) & bit) == (dot != " ")
 
 
 def test_solid_black_mark_does_not_invert_to_blank() -> None:
